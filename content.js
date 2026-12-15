@@ -30,8 +30,9 @@ async function loop() {
         await sleep(800);
       }
 
-      // Собираем все ссылки на странице
-      const allLinks = Array.from(document.querySelectorAll('a[href]'));
+      const organizationPanel = document.querySelector('.business-card-view')
+        || document.querySelector('.sidebar-view._name_orgpage');
+      const allLinks = organizationPanel ? Array.from(organizationPanel.querySelectorAll('a[href]')) : [];
 
       // Ищем ссылку на группу/страницу ВК (исключая кнопки репоста share.php)
       const vkEl = allLinks.find((a) => {
@@ -40,21 +41,28 @@ async function loop() {
       });
 
       // Ищем наличие сайта: блок business-urls-view ИЛИ ссылка с aria-label="Сайт"
-      const siteEl = document.querySelector('.business-urls-view a[href], a[aria-label="Сайт"], a[aria-label*="сайт" i]');
+      const siteEl = organizationPanel?.querySelector('.business-urls-view a[href], a[aria-label="Сайт"], a[aria-label*="сайт" i]');
 
-      const h1 = document.querySelector('h1');
-      const name = h1 ? h1.textContent.trim() : document.title.split('—')[0].trim();
+      const heading = organizationPanel?.querySelector('h1.orgpage-header-view__header')
+        || document.querySelector('.business-card-view h1');
+      const name = heading?.textContent.trim() || '';
+      const searchText = new URLSearchParams(window.location.search).get('text') || '';
+      const normalizedName = name.toLocaleLowerCase('ru').replace(/\s+/g, ' ').trim();
+      const normalizedQuery = searchText.toLocaleLowerCase('ru').replace(/\s+/g, ' ').trim();
+      const isSearchQueryName = normalizedName && normalizedQuery && normalizedName === normalizedQuery;
 
-      console.log(`[Parser] ${name} -> ВК: ${vkEl ? vkEl.href : 'НЕТ'} | Сайт: ${siteEl ? 'ЕСТЬ' : 'НЕТ'}`);
+      console.log(`[Parser] ${name || 'Заголовок организации не найден'} -> ВК: ${vkEl ? vkEl.href : 'НЕТ'} | Сайт: ${siteEl ? 'ЕСТЬ' : 'НЕТ'}`);
 
-      if (vkEl && !siteEl) {
+      if (organizationPanel && heading && name && !isSearchQueryName && vkEl && !siteEl) {
         const vkUrl = vkEl.href;
         const alreadySaved = state.leads.some((l) => l.vkUrl === vkUrl);
         if (!alreadySaved) {
-          const updatedLeads = [{ name, vkUrl, visited: false }, ...state.leads];
+          const updatedLeads = [{ name, vkUrl, visited: false, vkChecked: false }, ...state.leads];
           await chrome.storage.local.set({ leads: updatedLeads });
           console.log('[Parser] + ДОБАВЛЕНО В БАЗУ:', name);
         }
+      } else if (!heading || !name || isSearchQueryName) {
+        console.log('[Parser] Карточка пропущена: заголовок отсутствует или совпадает с поисковым запросом');
       }
 
       // Возвращаемся назад в список результатов

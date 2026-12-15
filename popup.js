@@ -11,7 +11,16 @@ function setStatus(message) {
 function getLeads() {
   return new Promise((resolve) => {
     chrome.storage.local.get({ leads: [] }, (result) => {
-      resolve(Array.isArray(result.leads) ? result.leads : []);
+      const leads = Array.isArray(result.leads) ? result.leads : [];
+      let migrated = false;
+      const normalizedLeads = leads.map((lead) => {
+        if (typeof lead.vkChecked === 'boolean') return lead;
+        migrated = true;
+        return { ...lead, vkChecked: false };
+      });
+
+      if (migrated) chrome.storage.local.set({ leads: normalizedLeads });
+      resolve(normalizedLeads);
     });
   });
 }
@@ -61,6 +70,13 @@ async function renderLeads() {
     name.className = 'lead-name';
     name.textContent = lead.name || 'Компания без названия';
 
+    let badge = null;
+    if (lead.vkChecked === true) {
+      badge = document.createElement('span');
+      badge.className = 'vk-checked-badge';
+      badge.textContent = 'ВК проверен (сайта нет)';
+    }
+
     const actions = document.createElement('div');
     actions.className = 'lead-actions';
 
@@ -94,7 +110,9 @@ async function renderLeads() {
     });
 
     actions.append(openButton, copyButton);
-    card.append(name, actions);
+    card.append(name);
+    if (badge) card.append(badge);
+    card.append(actions);
     card.dataset.index = String(index);
     leadsElement.append(card);
   });
@@ -162,7 +180,7 @@ document.getElementById('stop').addEventListener('click', async () => {
     });
 
     const tabs = await chrome.tabs.query({ url: 'https://yandex.ru/maps/*' });
-    await Promise.all(tabs.filter((tab) => tab.id).map((tab) => sendTabMessage(tab.id, { type: 'STOP' }).catch(() => null)));
+    await Promise.all(tabs.filter((tab) => tab.id).map((tab) => sendTabMessage(tab.id, { action: 'STOP' }).catch(() => null)));
     setStatus('Парсер остановлен');
   } catch (error) {
     setStatus('Не удалось остановить парсер');
@@ -171,7 +189,15 @@ document.getElementById('stop').addEventListener('click', async () => {
 
 document.getElementById('clear').addEventListener('click', async () => {
   try {
-    await saveLeads([]);
+    await new Promise((resolve, reject) => {
+      chrome.storage.local.set({ leads: [], checkedIds: [], vkChecking: false, vkCheckProgress: 0, vkCheckTotal: 0 }, () => {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message));
+          return;
+        }
+        resolve();
+      });
+    });
     await renderLeads();
     setStatus('База очищена');
   } catch (error) {
@@ -179,13 +205,69 @@ document.getElementById('clear').addEventListener('click', async () => {
   }
 });
 
-chrome.storage.local.get({ city: '', niche: '' }, (result) => {
+document.getElementById('checkVkBtn').addEventListener('click', async () => {
+  try {
+    const state = await chrome.storage.local.get({ leads: [], vkChecking: false, vkCheckProgress: 0, vkCheckTotal: 0 });
+    if (state.vkChecking) {
+      setStatus(`Проверка ВК: ${state.vkCheckProgress || 0} из ${state.vkCheckTotal || 0}`);
+      return;
+    }
+    const leads = Array.isArray(state.leads)
+      ? state.leads.map((lead) => ({ ...lead, vkChecked: lead.vkChecked === true }))
+      : [];
+    const firstIndex = leads.findIndex((lead) => lead.vkChecked !== true);
+
+    if (firstIndex === -1) {
+      setStatus('Нет компаний для проверки');
+      return;
+    }
+
+    const lead = leads[firstIndex];
+    if (!lead.vkUrl) {
+      setStatus('У первой компании отсутствует ссылка ВК');
+      return;
+    }
+
+    await new Promise((resolve, reject) => {
+      chrome.storage.local.set({
+        leads,
+        vkChecking: true,
+        vkCheckProgress: firstIndex + 1,
+        vkCheckTotal: leads.length
+      }, () => {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message));
+          return;
+        }
+        resolve();
+      });
+    });
+
+    await chrome.tabs.create({ url: lead.vkUrl, active: true });
+    setStatus(`Проверка ВК: ${firstIndex + 1} из ${leads.length}`);
+  } catch (error) {
+    setStatus('Не удалось запустить проверку ВК');
+  }
+});
+
+chrome.storage.local.get({ city: '', niche: '', vkChecking: false, vkCheckProgress: 0, vkCheckTotal: 0 }, (result) => {
   cityInput.value = result.city || '';
   nicheInput.value = result.niche || '';
+  if (result.vkChecking) setStatus(`Проверка ВК: ${result.vkCheckProgress || 0} из ${result.vkCheckTotal || 0}`);
 });
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName === 'local' && changes.leads) renderLeads();
+  if (areaName !== 'local') return;
+  if (changes.leads) renderLeads();
+  if (changes.vkChecking || changes.vkCheckProgress || changes.vkCheckTotal || changes.leads) {
+    chrome.storage.local.get({ vkChecking: false, vkCheckProgress: 0, vkCheckTotal: 0 }, (state) => {
+      if (state.vkChecking) {
+        setStatus(`Проверка ВК: ${state.vkCheckProgress || 0} из ${state.vkCheckTotal || 0}`);
+      } else if (changes.vkChecking?.newValue === false && (state.vkCheckTotal || 0) > 0) {
+        setStatus('Проверка ВК завершена');
+      }
+    });
+  }
 });
 
 renderLeads();

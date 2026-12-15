@@ -62,7 +62,10 @@
 
     .lead.visited { background: #e9eaec; color: #777; }
     .lead-name { margin-bottom: 8px; font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
+    .vk-checked-badge { display: inline-block; margin: 0 0 8px; padding: 4px 6px; border-radius: 5px; background: #e1f3e6; color: #18743b; font-size: 10px; font-weight: 700; }
     .lead-actions { display: flex; gap: 7px; }
+    .database-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+    .database-actions button { width: 100%; }
     .empty { padding: 14px 8px; color: #73777d; text-align: center; font-size: 12px; }
   </style>
 </head>
@@ -87,7 +90,10 @@
 
   <h2>Компании без сайта с ВКонтакте</h2>
   <div id="leads" aria-live="polite"></div>
-  <button id="clear" class="full" type="button">Очистить базу</button>
+  <div class="database-actions">
+    <button id="clear" type="button">Очистить базу</button>
+    <button id="checkVkBtn" class="primary" type="button">Проверить ВК</button>
+  </div>
 
   <script src="popup.js"></script>
 </body>

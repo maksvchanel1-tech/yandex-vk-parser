@@ -8,7 +8,9 @@
     "tabs"
   ],
   "host_permissions": [
-    "https://yandex.ru/maps/*"
+    "https://yandex.ru/maps/*",
+    "https://vk.com/*",
+    "https://vk.ru/*"
   ],
   "content_scripts": [
     {
@@ -19,8 +21,21 @@
         "content.js"
       ],
       "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://vk.com/*",
+        "https://vk.ru/*"
+      ],
+      "js": [
+        "vk_checker.js"
+      ],
+      "run_at": "document_idle"
     }
   ],
+  "background": {
+    "service_worker": "background.js"
+  },
   "action": {
     "default_title": "Парсер Яндекс Карт",
     "default_popup": "popup.html"

@@ -97,25 +97,52 @@ async function renderLeads() {
 
     actions.append(openButton);
     if (lead.vkChecked === true) {
-      const copyButton = document.createElement('button');
-      copyButton.type = 'button';
-      copyButton.textContent = 'Копировать заход';
-      copyButton.addEventListener('click', async () => {
+      const writeButton = document.createElement('button');
+      writeButton.type = 'button';
+      writeButton.textContent = 'Написать в ВК';
+      writeButton.addEventListener('click', async () => {
         const companyName = lead.name || 'ваш магазин';
         const description = (lead.vkDescription || '').replace(/\s+/g, ' ').trim();
         const direction = extractBusinessDirection(description);
         const opening = direction
           ? `Здравствуйте, увидел ваш магазин ${companyName} и посмотрел в группе информацию о ${direction}.`
           : `Здравствуйте, увидел ваш магазин ${companyName} и зашел к вам в группу. Увидел, что заказы сейчас принимаете через сообщения, поэтому решил написать.`;
-        const message = `${opening} Я занимаюсь разработкой сайтов и могу сделать для вас аккуратный сайт с каталогом и корзиной, чтобы клиентам было удобнее выбирать и оформлять заказы. Если актуально, могу показать пару примеров и рассказать по условиям.`;
+        const message = `${opening} Я занимаюсь разработкой сайтов и могу сделать для вас аккуратный сайт с каталогом и корзиной, чтобы клиентам было удобнее выбирать и оформлять заказы. Если актуально, могу сделать для вас бесплатный пример главной страницы именно под ваш магазин, чтобы вы посмотрели, как это будет выглядеть.`;
+        const targetUrl = lead.contactUrl || lead.vkUrl;
+
         try {
-          await navigator.clipboard.writeText(message);
-          setStatus('Сообщение скопировано');
+          try {
+            await navigator.clipboard.writeText(message);
+          } catch (clipboardError) {
+            console.warn('Не удалось скопировать сообщение в буфер обмена', clipboardError);
+          }
+
+          await new Promise((resolve, reject) => {
+            chrome.storage.local.set({
+              pendingAutofill: { url: targetUrl, text: message, timestamp: Date.now() }
+            }, () => {
+              if (chrome.runtime.lastError) {
+                reject(new Error(chrome.runtime.lastError.message));
+                return;
+              }
+              resolve();
+            });
+          });
+
+          await chrome.tabs.create({ url: targetUrl, active: true });
+          const latestLeads = await getLeads();
+          const current = latestLeads.find((item) => item.vkUrl === lead.vkUrl);
+          if (current) {
+            current.visited = true;
+            await saveLeads(latestLeads);
+            await renderLeads();
+          }
+          setStatus('Сообщение подготовлено в ВК');
         } catch (error) {
-          setStatus('Не удалось скопировать сообщение');
+          setStatus('Не удалось открыть диалог ВК');
         }
       });
-      actions.append(copyButton);
+      actions.append(writeButton);
     }
     card.append(name);
     if (badge) card.append(badge);

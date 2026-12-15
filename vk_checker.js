@@ -264,6 +264,90 @@
     return cleanedLines.join(' ').replace(/\s+/g, ' ').trim().slice(0, 200);
   }
 
+  function extractCommunityContact(vkUrl) {
+    const roots = [...new Set([...getVisibleInfoModals(), ...getCommunityInfoRoots()])];
+    const contactHeadings = roots.flatMap((root) => Array.from(root.querySelectorAll('div, span, h2, h3, strong')))
+      .filter((element) => isVisible(element) && /^контакты(?:\s+\d+)?(?:\s|$)/i.test((element.innerText || element.textContent || '').trim()));
+
+    for (const heading of contactHeadings) {
+      let section = heading.parentElement;
+      for (let level = 0; section && level < 5; level += 1, section = section.parentElement) {
+        if (section.closest(wallSelector)) break;
+        const profileLink = Array.from(section.querySelectorAll('a[href]')).find((link) => {
+          if (!isVisible(link)) return false;
+          try {
+            const target = new URL(link.href, window.location.href);
+            const group = new URL(vkUrl, window.location.href);
+            if (target.origin !== group.origin || target.href.replace(/\/$/, '') === group.href.replace(/\/$/, '')) return false;
+            return !/(?:club|public|event|app|wall|photo|video|away\.php|write)/i.test(target.pathname + target.search);
+          } catch (error) {
+            return false;
+          }
+        });
+
+        if (profileLink) {
+          const contactUrl = new URL(profileLink.href, window.location.href).href;
+          console.log('[VK Checker] Контакт из секции «Контакты» найден:', contactUrl);
+          return contactUrl;
+        }
+
+        if (level >= 2 && /^контакты(?:\s+\d+)?(?:\s|$)/i.test((section.innerText || '').trim())) break;
+      }
+    }
+
+    console.log('[VK Checker] Секция «Контакты» не содержит подходящей ссылки на профиль');
+    return null;
+  }
+
+  function urlMatchesTarget(currentUrl, targetUrl) {
+    try {
+      const current = new URL(currentUrl);
+      const target = new URL(targetUrl);
+      return current.origin === target.origin
+        && (current.pathname === target.pathname || current.pathname.startsWith('/im'));
+    } catch (error) {
+      return false;
+    }
+  }
+
+  async function processPendingAutofill() {
+    const state = await chrome.storage.local.get({ pendingAutofill: null });
+    const pending = state.pendingAutofill;
+    if (!pending || !pending.url || !pending.text || Date.now() - pending.timestamp > 30000) {
+      if (pending) await chrome.storage.local.remove('pendingAutofill');
+      return;
+    }
+
+    const isDialog = Boolean(document.querySelector('[role="dialog"], .im-page, .im-chat-input--text, .im_editable'));
+    if (!urlMatchesTarget(window.location.href, pending.url) && !isDialog) return;
+
+    console.log('[VK Checker] Подготовка сообщения в диалоге');
+    await pause(1500);
+
+    const writeButton = Array.from(document.querySelectorAll('button, a, [role="button"], span'))
+      .find((element) => isVisible(element)
+        && /^(написать сообщение|написать)$/i.test((element.innerText || element.textContent || '').trim()));
+    if (writeButton && !document.querySelector('div[role="textbox"], textarea, .im-chat-input--text, .im_editable')) {
+      writeButton.click();
+      await pause(1000);
+    }
+
+    const input = document.querySelector('div[role="textbox"]')
+      || document.querySelector('textarea')
+      || document.querySelector('.im-chat-input--text')
+      || document.querySelector('.im_editable');
+    if (!input) {
+      console.warn('[VK Checker] Поле ввода сообщения не найдено, оставляю pendingAutofill для повторной попытки');
+      return;
+    }
+
+    input.focus();
+    document.execCommand('insertText', false, pending.text);
+    input.dispatchEvent(new InputEvent('input', { bubbles: true }));
+    await chrome.storage.local.remove('pendingAutofill');
+    console.log('[VK Checker] Текст вставлен в поле сообщения, отправка не выполнялась');
+  }
+
   function sendCloseRequest() {
     chrome.runtime.sendMessage({ action: 'CLOSE_VK_CHECKER_TAB' }, () => {
       void chrome.runtime.lastError;
@@ -288,6 +372,7 @@
 
     await expandCommunityInfo();
     const vkDescription = extractCommunityDescription();
+    const contactUrl = extractCommunityContact(lead.vkUrl);
     console.log('[VK Checker] Описание сообщества (до 200 символов):', vkDescription);
     const externalWebsite = findExternalWebsite();
     console.log('[VK Checker] Итог проверки сайта:', externalWebsite ? `сайт найден: ${externalWebsite}` : 'сайт не найден');
@@ -304,6 +389,7 @@
       } else {
         currentLead.vkChecked = true;
         currentLead.vkDescription = vkDescription;
+        currentLead.contactUrl = contactUrl;
         console.log('[VK Checker] Решение: оставил компанию, сайт в описании и контактах не найден', currentLead.name);
       }
       await chrome.storage.local.set({ leads });
@@ -326,13 +412,18 @@
     window.location.href = nextLead.vkUrl;
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => processQueue().catch((error) => {
-      console.error('[VK Checker] Ошибка проверки сообщества:', error);
-    }), { once: true });
-  } else {
+  async function onPageReady() {
+    processPendingAutofill().catch((error) => {
+      console.error('[VK Checker] Ошибка автозаполнения сообщения:', error);
+    });
     processQueue().catch((error) => {
       console.error('[VK Checker] Ошибка проверки сообщества:', error);
     });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', onPageReady, { once: true });
+  } else {
+    onPageReady();
   }
 })();

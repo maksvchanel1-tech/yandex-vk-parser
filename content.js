@@ -1,5 +1,50 @@
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+function hasUncheckedCards(checkedSet) {
+  return Array.from(document.querySelectorAll('.search-snippet-view__body[data-id]'))
+    .some((card) => {
+      const id = card.getAttribute('data-id');
+      return id && !checkedSet.has(id);
+    });
+}
+
+async function scrollListForMoreResults(scrollBox, checkedSet, initialCards) {
+  const maxAdditionalAttempts = 4;
+
+  for (let attempt = 0; attempt <= maxAdditionalAttempts; attempt += 1) {
+    const cards = attempt === 0
+      ? initialCards
+      : Array.from(document.querySelectorAll('.search-snippet-view__body[data-id]'));
+    const lastCard = cards[cards.length - 1];
+
+    if (lastCard) {
+      lastCard.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+
+    scrollBox.scrollTop += 1000;
+    scrollBox.dispatchEvent(new Event('scroll', { bubbles: true }));
+    scrollBox.dispatchEvent(new WheelEvent('wheel', { deltaY: 800, bubbles: true }));
+
+    const isInitialScroll = attempt === 0;
+    const waitTime = isInitialScroll ? 2200 : 2000;
+    console.log(`[Parser] Скролл списка ${attempt + 1}/${maxAdditionalAttempts + 1}, ожидание ${waitTime} мс`);
+    await sleep(waitTime);
+
+    if (hasUncheckedCards(checkedSet)) {
+      console.log('[Parser] Обнаружены новые непроверенные карточки после прокрутки');
+      return true;
+    }
+
+    if (attempt < maxAdditionalAttempts) {
+      console.log(`[Parser] Новых data-id пока нет, повторная попытка ${attempt + 1}/${maxAdditionalAttempts}`);
+    }
+  }
+
+  console.log('Список полностью пройден');
+  await chrome.storage.local.set({ autoStart: false });
+  return false;
+}
+
 // Главный цикл запускается сам при загрузке и работает по состоянию из storage
 async function loop() {
   while (true) {
@@ -105,18 +150,8 @@ async function loop() {
           document.querySelector('.search-list-view__list');
 
         if (scrollBox) {
-          const prevScroll = scrollBox.scrollTop;
-          scrollBox.scrollTop += 700;
-          console.log('[Parser] Скроллю список вниз...');
-          await sleep(1500);
-
-          // Если скролл упёрся в самый низ и новые карточки не подгрузились — стоп
-          const newCards = Array.from(document.querySelectorAll('.search-snippet-view__body[data-id]'));
-          const hasUnchecked = newCards.some((c) => !checkedSet.has(c.getAttribute('data-id')));
-          if (!hasUnchecked && scrollBox.scrollTop === prevScroll) {
-            console.log('[Parser] Весь список пройден. Остановка.');
-            await chrome.storage.local.set({ autoStart: false });
-          }
+          const moreResultsFound = await scrollListForMoreResults(scrollBox, checkedSet, cards);
+          if (!moreResultsFound) continue;
         } else {
           await sleep(1000);
         }

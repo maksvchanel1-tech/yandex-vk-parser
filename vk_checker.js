@@ -132,12 +132,20 @@
       let target = '';
       try {
         target = new URL(link.href).searchParams.get('to') || '';
+        if (!target) continue;
+        try { target = decodeURIComponent(target); } catch (error) {}
+        try { target = decodeURIComponent(target); } catch (error) {}
       } catch (error) {
         console.warn('[VK Checker] Не удалось разобрать ссылку away.php:', link.href, error);
         continue;
       }
 
       if (!target) continue;
+      const lowerTarget = target.toLowerCase();
+      if (lowerTarget.includes('t.me/') || lowerTarget.includes('telegram.me/')) {
+        console.log('[VK Checker] Telegram-ссылка пропущена, сайт не найден:', target);
+        continue;
+      }
 
       try {
         const host = new URL(target).hostname.toLowerCase();

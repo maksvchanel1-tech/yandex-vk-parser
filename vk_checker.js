@@ -4,34 +4,27 @@
     'vk.com',
     'vk.ru',
     'vk.cc',
+    'vk.me',
     't.me',
     'telegram.me',
     'wa.me',
     'whatsapp.com',
     'ok.ru',
-    'yandex.ru',
     'youtube.com',
+    'youtu.be',
     'instagram.com',
     'avito.ru',
-    '2gis.ru'
+    'yandex.ru',
+    '2gis.ru',
+    'google.com',
+    'mail.ru',
+    'vk.team',
+    'vk.company',
+    'rustore.ru',
+    'dzen.ru',
+    'viber.com'
   ];
-  const urlTextPattern = /^https?:\/\//i;
-  const domainTextPattern = /^(?:www\.)?[a-z0-9-]+\.(?:ru|рф|com|net|org|site|online|store|shop|su|pro)(?:\/|$)/i;
   const wallSelector = '#wall, [id*="wall"], [class*="wall"]';
-  const excludedTextPatterns = [
-    /t\.me\//i,
-    /vk\.com\//i,
-    /vk\.ru\//i,
-    /wa\.me\//i,
-    /ok\.ru\//i,
-    /instagram\.com\//i,
-    /youtube\.com\//i,
-    /avito\.ru\//i,
-    /telegram\.me\//i,
-    /whatsapp\.com\//i,
-    /vk\.cc\//i,
-    /2gis\.ru\//i
-  ];
 
   function getCommunityInfoRoots() {
     const selectors = [
@@ -57,12 +50,12 @@
 
     const moreButtons = Array.from(document.querySelectorAll('button, a, [role="button"], div'))
       .filter((element) => isVisible(element)
-        && /^(ещё|еще|подробнее|подробная информация)(\b|…|\.\.\.)?$/i.test((element.innerText || element.textContent || '').trim()));
+        && /^(ещё|еще|подробнее|подробная информация)(\b|…|\.\.\.)?$/i.test((element.innerText || '').trim()));
     moreButtons.forEach((button) => {
       let container = button.parentElement;
       for (let level = 0; container && level < 5; level += 1, container = container.parentElement) {
         if (container.closest(wallSelector)) break;
-        const text = container.innerText || container.textContent || '';
+        const text = container.innerText || '';
         if (text.length > 5000) break;
         if (level >= 1 && text.trim().length > 40) {
           roots.add(container);
@@ -77,7 +70,7 @@
 
   function getVisibleInfoModals() {
     return Array.from(document.querySelectorAll(
-      '[role="dialog"], .popup_box_container, .vkuiModalPage, .vkuiPopoutWrapper, .vkuiModalRoot, [class*="ModalRoot"]'
+      '[role="dialog"], .vkuiModalPage, .popup_box_container'
     ))
       .filter((element) => element.getClientRects().length > 0
         && !element.closest(wallSelector));
@@ -98,7 +91,7 @@
     });
     let ancestor = element.parentElement;
     for (let level = 0; ancestor && level < 3; level += 1, ancestor = ancestor.parentElement) {
-      const text = (ancestor.innerText || ancestor.textContent || '').toLowerCase();
+      const text = (ancestor.innerText || '').toLowerCase();
       if (text.length <= 300 && text.includes('подписаться')) return true;
     }
     return hasDownChevron && element.getClientRects().length > 0;
@@ -106,7 +99,7 @@
 
   async function expandCommunityInfo() {
     const existingModal = getVisibleInfoModals().find((element) =>
-      /подробная информация/i.test(element.innerText || element.textContent || '')
+      /подробная информация/i.test(element.innerText || '')
     );
     if (existingModal) {
       console.log('[VK Checker] Уже открыто окно «Подробная информация»');
@@ -116,7 +109,7 @@
     const roots = getCommunityInfoRoots();
     const detailsButtons = [...new Set(roots.flatMap((root) => Array.from(root.querySelectorAll('button, a, [role="button"]'))))]
       .filter((element) => isVisible(element)
-        && /^(ещё|еще|подробнее|подробная информация)(\b|…|\.\.\.)?$/i.test(element.textContent.trim())
+        && /^(ещё|еще|подробнее|подробная информация)(\b|…|\.\.\.)?$/i.test((element.innerText || '').trim())
         && !isTopHeaderMoreButton(element));
     const detailsButton = detailsButtons[detailsButtons.length - 1];
 
@@ -129,136 +122,48 @@
     await pause(1000);
   }
 
-  function decodeRepeatedly(value) {
-    let decoded = value;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        const next = decodeURIComponent(decoded.replace(/\+/g, '%20'));
-        if (next === decoded) break;
-        decoded = next;
-      } catch (error) {
-        break;
-      }
-    }
-    return decoded;
-  }
-
-  function getUrlCandidates(value) {
-    const decoded = decodeRepeatedly(value.trim());
-    const candidates = [];
-    const awayTarget = decoded.match(/away\.php\?[^\s#]*\bto=([^&#\s]+)/i);
-    if (awayTarget) candidates.push(decodeRepeatedly(awayTarget[1]));
-    const urlMatches = decoded.match(/https?:\/\/[^\s"'<>]+/gi) || [];
-    candidates.push(...urlMatches);
-
-    const bareDomainMatches = decoded.match(/(?:^|[\s(])((?:www\.)?[a-z0-9-]+\.(?:ru|рф|com|net|org|site|online|store|shop|su|pro)(?:\/[^\s"'<>]*)?)/gi) || [];
-    bareDomainMatches.forEach((match) => candidates.push(match.trim().replace(/^[\s(]+/, '')));
-    return [...new Set(candidates.map((candidate) => candidate.replace(/[),.;]+$/, '')))];
-  }
-
-  function isExcludedTarget(candidate) {
-    try {
-      const hostname = new URL(/^https?:\/\//i.test(candidate) ? candidate : `https://${candidate}`).hostname.toLowerCase();
-      return excludedDomains.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`));
-    } catch (error) {
-      return true;
-    }
-  }
-
-  function getExternalTarget(link) {
-    const rawHref = link.getAttribute('href') || link.href || '';
-    if (!rawHref) return null;
-    let candidates = [];
-    let isAwayLink = false;
-
-    try {
-      const parsedHref = new URL(link.href || rawHref, window.location.href);
-      isAwayLink = /away\.php$/i.test(parsedHref.pathname);
-      if (isAwayLink) {
-        const encodedTarget = parsedHref.searchParams.get('to');
-        if (encodedTarget) {
-          let decodedTarget = encodedTarget;
-          try {
-            decodedTarget = decodeURIComponent(encodedTarget);
-          } catch (error) {
-            decodedTarget = encodedTarget;
-          }
-          candidates = getUrlCandidates(decodedTarget);
-        }
-      } else if (/https?:\/\//i.test(parsedHref.href)) {
-        candidates = getUrlCandidates(parsedHref.href);
-      }
-    } catch (error) {
-      const decodedHref = decodeRepeatedly(rawHref);
-      isAwayLink = /away\.php\?[^#]*\bto=/i.test(decodedHref);
-      if (isAwayLink || /https?:\/\//i.test(decodedHref)) candidates = getUrlCandidates(decodedHref);
-    }
-
-    if (!isAwayLink && !/https?:\/\//i.test(rawHref)) return null;
-    console.log('[VK Checker] Кандидат ссылки:', { href: rawHref, targets: candidates });
-    const externalCandidate = candidates.find((candidate) => !isExcludedTarget(candidate));
-    if (externalCandidate) {
-      console.log('[VK Checker] Внешний сайт найден в ссылке:', externalCandidate);
-      return externalCandidate;
-    }
-    return null;
-  }
-
-  function getVisibleTextCandidates(root) {
-    const candidates = [];
-    root.querySelectorAll('span, a, div').forEach((element) => {
-      if (!isVisible(element) || element.closest(wallSelector)) return;
-      const text = (element.innerText || element.textContent || '').trim().replace(/\s+/g, ' ');
-      if (!text || text.length > 300) return;
-      if (urlTextPattern.test(text) || domainTextPattern.test(text)) candidates.push({ element, text });
-    });
-    return candidates;
-  }
-
   function findExternalWebsite() {
-    const roots = [...new Set([...getCommunityInfoRoots(), ...getVisibleInfoModals()])];
-    const candidateTexts = [];
+    const openModals = getVisibleInfoModals();
+    const roots = openModals.length > 0 ? openModals : getCommunityInfoRoots();
+    const links = [...new Set(roots.flatMap((root) => Array.from(root.querySelectorAll('a[href*="away.php?to="]'))))]
+      .filter((link) => !link.closest(wallSelector));
 
-    for (const root of roots) {
-      for (const link of root.querySelectorAll('a[href]')) {
-        if (link.closest(wallSelector)) continue;
-        const externalTarget = getExternalTarget(link);
-        if (externalTarget) return externalTarget;
+    for (const link of links) {
+      let target = '';
+      try {
+        target = new URL(link.href).searchParams.get('to') || '';
+      } catch (error) {
+        console.warn('[VK Checker] Не удалось разобрать ссылку away.php:', link.href, error);
+        continue;
       }
 
-      for (const candidate of getVisibleTextCandidates(root)) {
-        candidateTexts.push(candidate.text);
-        if (excludedTextPatterns.some((pattern) => pattern.test(candidate.text))) {
-          console.log('[VK Checker] Текстовая ссылка пропущена как соцсеть/мессенджер:', candidate.text);
-          continue;
-        }
-        const targets = getUrlCandidates(candidate.text);
-        console.log('[VK Checker] Кандидат текстового элемента:', candidate.text, '=>', targets);
-        const externalTarget = targets.find((target) => !isExcludedTarget(target));
-        if (externalTarget) {
-          console.log('[VK Checker] Внешний сайт найден в тексте:', externalTarget);
-          return externalTarget;
-        }
+      if (!target) continue;
+
+      try {
+        const host = new URL(target).hostname.toLowerCase();
+        const isExcluded = excludedDomains.some((domain) => host === domain || host.endsWith(`.${domain}`));
+        console.log('[VK Checker] Проверяю целевую ссылку:', { target, host, isExcluded });
+        if (!isExcluded) return target;
+      } catch (error) {
+        console.warn('[VK Checker] Целевая ссылка не является корректным URL:', target);
       }
     }
 
-    console.log('[VK Checker] Кандидаты видимого текста:', candidateTexts);
+    console.log('[VK Checker] В разрешённых блоках не найдено внешних away.php ссылок');
     return null;
   }
 
   function extractCommunityDescription() {
     const roots = [...new Set([...getCommunityInfoRoots(), ...getVisibleInfoModals()])];
     const sourceText = roots
-      .map((root) => root.innerText || root.textContent || '')
+      .map((root) => root.innerText || '')
       .join('\n');
     const cleanedLines = sourceText
       .split(/\n+/)
       .map((line) => line.replace(/\s+/g, ' ').trim())
       .filter((line) => line
-        && !/^https?:\/\//i.test(line)
         && !/^(?:телефон|адрес|сайт|подробнее|подробная информация|ещё|еще)\s*:?$/i.test(line)
         && !/^\+?[\d\s().-]{7,}$/.test(line))
-      .map((line) => line.replace(/https?:\/\/\S+/gi, '').trim())
       .filter(Boolean);
 
     return cleanedLines.join(' ').replace(/\s+/g, ' ').trim().slice(0, 200);
@@ -267,7 +172,7 @@
   function extractCommunityContact(vkUrl) {
     const roots = [...new Set([...getVisibleInfoModals(), ...getCommunityInfoRoots()])];
     const contactHeadings = roots.flatMap((root) => Array.from(root.querySelectorAll('div, span, h2, h3, strong')))
-      .filter((element) => isVisible(element) && /^контакты(?:\s+\d+)?(?:\s|$)/i.test((element.innerText || element.textContent || '').trim()));
+      .filter((element) => isVisible(element) && /^контакты(?:\s+\d+)?(?:\s|$)/i.test((element.innerText || '').trim()));
 
     for (const heading of contactHeadings) {
       let section = heading.parentElement;
@@ -326,7 +231,7 @@
 
     const writeButton = Array.from(document.querySelectorAll('button, a, [role="button"], span'))
       .find((element) => isVisible(element)
-        && /^(написать сообщение|написать)$/i.test((element.innerText || element.textContent || '').trim()));
+        && /^(написать сообщение|написать)$/i.test((element.innerText || '').trim()));
     if (writeButton && !document.querySelector('div[role="textbox"], textarea, .im-chat-input--text, .im_editable')) {
       writeButton.click();
       await pause(1000);
@@ -384,6 +289,7 @@
     const currentLead = leads.find((item) => item.vkUrl === lead.vkUrl && item.vkChecked !== true);
     if (currentLead) {
       if (externalWebsite) {
+        console.warn('[VK Checker] УДАЛЯЮ группу, так как найден сайт:', externalWebsite);
         leads = leads.filter((item) => item.vkUrl !== currentLead.vkUrl);
         console.log('[VK Checker] Решение: удалил компанию, найден внешний сайт', { name: currentLead.name, website: externalWebsite });
       } else {

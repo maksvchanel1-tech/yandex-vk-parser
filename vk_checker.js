@@ -120,7 +120,7 @@
       }
     }
 
-    await pause(1200);
+    await pause(700);
     const startedAt = Date.now();
     while (!findDetailsModal() && Date.now() - startedAt < 6000) {
       await pause(250);
@@ -299,7 +299,6 @@
     const initialState = await chrome.storage.local.get({ vkChecking: false, leads: [] });
     if (initialState.vkChecking !== true) return;
 
-    await pause(2000);
     let state = await chrome.storage.local.get({ vkChecking: false, leads: [] });
     if (state.vkChecking !== true) return;
 

@@ -18,6 +18,20 @@
   const urlTextPattern = /^https?:\/\//i;
   const domainTextPattern = /^(?:www\.)?[a-z0-9-]+\.(?:ru|рф|com|net|org|site|online|store|shop|su|pro)(?:\/|$)/i;
   const wallSelector = '#wall, [id*="wall"], [class*="wall"]';
+  const excludedTextPatterns = [
+    /t\.me\//i,
+    /vk\.com\//i,
+    /vk\.ru\//i,
+    /wa\.me\//i,
+    /ok\.ru\//i,
+    /instagram\.com\//i,
+    /youtube\.com\//i,
+    /avito\.ru\//i,
+    /telegram\.me\//i,
+    /whatsapp\.com\//i,
+    /vk\.cc\//i,
+    /2gis\.ru\//i
+  ];
 
   function getCommunityInfoRoots() {
     const selectors = [
@@ -73,6 +87,23 @@
     return Boolean(element && element.getClientRects().length > 0);
   }
 
+  function isTopHeaderMoreButton(element) {
+    const hasDownChevron = Array.from(element.querySelectorAll('svg')).some((svg) => {
+      const iconLabel = `${svg.getAttribute('aria-label') || ''} ${svg.getAttribute('class') || ''}`;
+      const pathData = Array.from(svg.querySelectorAll('path, polyline, polygon'))
+        .map((shape) => shape.getAttribute('d') || shape.getAttribute('points') || '')
+        .join(' ');
+      return /chevron|arrow.?down|down.?arrow|иконка.?вниз|стрелк.?вниз/i.test(iconLabel)
+        || /(?:M\s*\d+(?:\.\d+)?[\s,]+\d+(?:\.\d+)?\s*[Ll]\s*[-\d.]+[\s,]+[-\d.]+\s*[-\d.]+[\s,]+[-\d.]+)/i.test(pathData);
+    });
+    let ancestor = element.parentElement;
+    for (let level = 0; ancestor && level < 3; level += 1, ancestor = ancestor.parentElement) {
+      const text = (ancestor.innerText || ancestor.textContent || '').toLowerCase();
+      if (text.length <= 300 && text.includes('подписаться')) return true;
+    }
+    return hasDownChevron && element.getClientRects().length > 0;
+  }
+
   async function expandCommunityInfo() {
     const existingModal = getVisibleInfoModals().find((element) =>
       /подробная информация/i.test(element.innerText || element.textContent || '')
@@ -83,14 +114,17 @@
     }
 
     const roots = getCommunityInfoRoots();
-    const detailsButton = roots.flatMap((root) => Array.from(root.querySelectorAll('button, a, [role="button"]')))
-      .find((element) => isVisible(element) && /^(ещё|еще|подробнее|подробная информация)(\b|…|\.\.\.)?$/i.test(element.textContent.trim()));
+    const detailsButtons = [...new Set(roots.flatMap((root) => Array.from(root.querySelectorAll('button, a, [role="button"]'))))]
+      .filter((element) => isVisible(element)
+        && /^(ещё|еще|подробнее|подробная информация)(\b|…|\.\.\.)?$/i.test(element.textContent.trim())
+        && !isTopHeaderMoreButton(element));
+    const detailsButton = detailsButtons[detailsButtons.length - 1];
 
     if (!detailsButton) {
-      console.log('[VK Checker] Кнопка «Ещё» в правом блоке не найдена');
+      console.log('[VK Checker] Нижняя кнопка «Ещё» в блоке информации не найдена');
       return;
     }
-    console.log('[VK Checker] Нажимаю кнопку «Ещё» / подробной информации');
+    console.log('[VK Checker] Нажимаю нижнюю кнопку «Ещё» в блоке информации', detailsButton);
     detailsButton.click();
     await pause(1000);
   }
@@ -134,13 +168,34 @@
   function getExternalTarget(link) {
     const rawHref = link.getAttribute('href') || link.href || '';
     if (!rawHref) return null;
-    const decodedHref = decodeRepeatedly(rawHref);
-    const isAwayLink = /away\.php\?[^#]*\bto=/i.test(decodedHref);
-    const hasWebUrl = /https?:\/\//i.test(decodedHref);
-    if (!isAwayLink && !hasWebUrl) return null;
+    let candidates = [];
+    let isAwayLink = false;
 
-    const candidates = getUrlCandidates(decodedHref);
-    console.log('[VK Checker] Кандидат ссылки:', { href: rawHref, decoded: decodedHref, targets: candidates });
+    try {
+      const parsedHref = new URL(link.href || rawHref, window.location.href);
+      isAwayLink = /away\.php$/i.test(parsedHref.pathname);
+      if (isAwayLink) {
+        const encodedTarget = parsedHref.searchParams.get('to');
+        if (encodedTarget) {
+          let decodedTarget = encodedTarget;
+          try {
+            decodedTarget = decodeURIComponent(encodedTarget);
+          } catch (error) {
+            decodedTarget = encodedTarget;
+          }
+          candidates = getUrlCandidates(decodedTarget);
+        }
+      } else if (/https?:\/\//i.test(parsedHref.href)) {
+        candidates = getUrlCandidates(parsedHref.href);
+      }
+    } catch (error) {
+      const decodedHref = decodeRepeatedly(rawHref);
+      isAwayLink = /away\.php\?[^#]*\bto=/i.test(decodedHref);
+      if (isAwayLink || /https?:\/\//i.test(decodedHref)) candidates = getUrlCandidates(decodedHref);
+    }
+
+    if (!isAwayLink && !/https?:\/\//i.test(rawHref)) return null;
+    console.log('[VK Checker] Кандидат ссылки:', { href: rawHref, targets: candidates });
     const externalCandidate = candidates.find((candidate) => !isExcludedTarget(candidate));
     if (externalCandidate) {
       console.log('[VK Checker] Внешний сайт найден в ссылке:', externalCandidate);
@@ -173,6 +228,10 @@
 
       for (const candidate of getVisibleTextCandidates(root)) {
         candidateTexts.push(candidate.text);
+        if (excludedTextPatterns.some((pattern) => pattern.test(candidate.text))) {
+          console.log('[VK Checker] Текстовая ссылка пропущена как соцсеть/мессенджер:', candidate.text);
+          continue;
+        }
         const targets = getUrlCandidates(candidate.text);
         console.log('[VK Checker] Кандидат текстового элемента:', candidate.text, '=>', targets);
         const externalTarget = targets.find((target) => !isExcludedTarget(target));

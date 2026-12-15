@@ -1,0 +1,132 @@
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Главный цикл запускается сам при загрузке и работает по состоянию из storage
+async function loop() {
+  while (true) {
+    const state = await chrome.storage.local.get({
+      autoStart: false,
+      checkedIds: [],
+      leads: []
+    });
+
+    if (!state.autoStart) {
+      await sleep(800);
+      continue;
+    }
+
+    const url = window.location.href;
+    const checkedSet = new Set(state.checkedIds);
+
+    // СЦЕНАРИЙ 1: Мы внутри открытой карточки организации (/maps/org/)
+    if (url.includes('/maps/org/')) {
+      console.log('[Parser] Открыта карточка организации, анализирую...');
+      await sleep(1200);
+
+      // Если есть кнопка "Подробнее об организации", жмём её, чтобы раскрыть все ссылки
+      const moreBtn = Array.from(document.querySelectorAll('button, a, div[role="button"]'))
+        .find((el) => el.textContent && el.textContent.trim() === 'Подробнее об организации');
+      if (moreBtn) {
+        moreBtn.click();
+        await sleep(800);
+      }
+
+      // Собираем все ссылки на странице
+      const allLinks = Array.from(document.querySelectorAll('a[href]'));
+
+      // Ищем ссылку на группу/страницу ВК (исключая кнопки репоста share.php)
+      const vkEl = allLinks.find((a) => {
+        const href = a.href.toLowerCase();
+        return (href.includes('https://vk.com') || href.includes('vk.ru/')) && !href.includes('share.php');
+      });
+
+      // Ищем наличие сайта: блок business-urls-view ИЛИ ссылка с aria-label="Сайт"
+      const siteEl = document.querySelector('.business-urls-view a[href], a[aria-label="Сайт"], a[aria-label*="сайт" i]');
+
+      const h1 = document.querySelector('h1');
+      const name = h1 ? h1.textContent.trim() : document.title.split('—')[0].trim();
+
+      console.log(`[Parser] ${name} -> ВК: ${vkEl ? vkEl.href : 'НЕТ'} | Сайт: ${siteEl ? 'ЕСТЬ' : 'НЕТ'}`);
+
+      if (vkEl && !siteEl) {
+        const vkUrl = vkEl.href;
+        const alreadySaved = state.leads.some((l) => l.vkUrl === vkUrl);
+        if (!alreadySaved) {
+          const updatedLeads = [{ name, vkUrl, visited: false }, ...state.leads];
+          await chrome.storage.local.set({ leads: updatedLeads });
+          console.log('[Parser] + ДОБАВЛЕНО В БАЗУ:', name);
+        }
+      }
+
+      // Возвращаемся назад в список результатов
+      console.log('[Parser] Возвращаюсь к списку...');
+      window.history.back();
+      await sleep(1500);
+      continue;
+    }
+
+    // СЦЕНАРИЙ 2: Мы на странице со списком результатов (/search/)
+    if (url.includes('/search/') || url.includes('text=')) {
+      await sleep(1000);
+
+      // Находим все карточки в списке
+      const cards = Array.from(document.querySelectorAll('.search-snippet-view__body[data-id]'));
+      const nextCard = cards.find((card) => !checkedSet.has(card.getAttribute('data-id')));
+
+      if (nextCard) {
+        const id = nextCard.getAttribute('data-id');
+        checkedSet.add(id);
+        await chrome.storage.local.set({ checkedIds: Array.from(checkedSet) });
+
+        console.log('[Parser] Кликаю по карточке ID:', id);
+        nextCard.scrollIntoView({ block: 'center' });
+        await sleep(300);
+
+        // Кликаем по ссылке или заголовку внутри карточки
+        const clickTarget =
+          nextCard.querySelector('a[href*="/maps/org/"]') ||
+          nextCard.querySelector('.search-business-snippet-view__title') ||
+          nextCard;
+
+        clickTarget.click();
+        await sleep(1500);
+        continue;
+      } else {
+        // Видимые карточки закончились — скроллим левый список вниз
+        const scrollBox =
+          document.querySelector('.scroll__container') ||
+          document.querySelector('.search-list-view__list');
+
+        if (scrollBox) {
+          const prevScroll = scrollBox.scrollTop;
+          scrollBox.scrollTop += 700;
+          console.log('[Parser] Скроллю список вниз...');
+          await sleep(1500);
+
+          // Если скролл упёрся в самый низ и новые карточки не подгрузились — стоп
+          const newCards = Array.from(document.querySelectorAll('.search-snippet-view__body[data-id]'));
+          const hasUnchecked = newCards.some((c) => !checkedSet.has(c.getAttribute('data-id')));
+          if (!hasUnchecked && scrollBox.scrollTop === prevScroll) {
+            console.log('[Parser] Весь список пройден. Остановка.');
+            await chrome.storage.local.set({ autoStart: false });
+          }
+        } else {
+          await sleep(1000);
+        }
+      }
+    }
+
+    await sleep(600);
+  }
+}
+
+// Слушаем кнопки из popup.js на случай ручного старта/стопа
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg.action === 'START') {
+    chrome.storage.local.set({ autoStart: true });
+  }
+  if (msg.action === 'STOP') {
+    chrome.storage.local.set({ autoStart: false });
+  }
+});
+
+loop();

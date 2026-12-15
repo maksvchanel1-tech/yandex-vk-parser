@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Парсер Яндекс Карт: компании с ВКонтакте",
+  "version": "1.0.0",
+  "description": "Находит компании с ВКонтакте, у которых не указан сайт, и сохраняет контакты локально.",
+  "permissions": [
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://yandex.ru/maps/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://yandex.ru/maps/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Парсер Яндекс Карт",
+    "default_popup": "popup.html"
+  }
+}

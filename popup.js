@@ -95,27 +95,63 @@ async function renderLeads() {
       }
     });
 
-    const copyButton = document.createElement('button');
-    copyButton.type = 'button';
-    copyButton.textContent = 'Копировать заход';
-    copyButton.addEventListener('click', async () => {
-      const companyName = lead.name || 'ваш магазин';
-      const message = `Здравствуйте, увидел ваш магазин ${companyName}. Подскажите, пожалуйста, рассматриваете ли вы сотрудничество по продвижению во ВКонтакте? Буду рад коротко рассказать, чем могу быть полезен.`;
-      try {
-        await navigator.clipboard.writeText(message);
-        setStatus('Сообщение скопировано');
-      } catch (error) {
-        setStatus('Не удалось скопировать сообщение');
-      }
-    });
-
-    actions.append(openButton, copyButton);
+    actions.append(openButton);
+    if (lead.vkChecked === true) {
+      const copyButton = document.createElement('button');
+      copyButton.type = 'button';
+      copyButton.textContent = 'Копировать заход';
+      copyButton.addEventListener('click', async () => {
+        const companyName = lead.name || 'ваш магазин';
+        const description = (lead.vkDescription || '').replace(/\s+/g, ' ').trim();
+        const direction = extractBusinessDirection(description);
+        const opening = direction
+          ? `Здравствуйте, увидел ваш магазин ${companyName} и посмотрел в группе информацию о ${direction}.`
+          : `Здравствуйте, увидел ваш магазин ${companyName} и зашел к вам в группу. Увидел, что заказы сейчас принимаете через сообщения, поэтому решил написать.`;
+        const message = `${opening} Я занимаюсь разработкой сайтов и могу сделать для вас аккуратный сайт с каталогом и корзиной, чтобы клиентам было удобнее выбирать и оформлять заказы. Если актуально, могу показать пару примеров и рассказать по условиям.`;
+        try {
+          await navigator.clipboard.writeText(message);
+          setStatus('Сообщение скопировано');
+        } catch (error) {
+          setStatus('Не удалось скопировать сообщение');
+        }
+      });
+      actions.append(copyButton);
+    }
     card.append(name);
     if (badge) card.append(badge);
     card.append(actions);
     card.dataset.index = String(index);
     leadsElement.append(card);
   });
+}
+
+function extractBusinessDirection(description) {
+  const cleaned = (description || '')
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/\b[\w.-]+\.(?:ru|рф|com|net|org|site|online|store|shop|su|pro)\b/gi, '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+
+  const sentences = cleaned.split(/[.!?]+/).map((sentence) => sentence.trim()).filter(Boolean);
+  const informativeText = sentences.find((sentence) => /торт|выпеч|кондитер|десерт|ремонт|достав|услуг|цвет|букет|одежд|мебел|украшен|космет|подар|заказ|изготов/i.test(sentence)) || cleaned;
+  const directionRules = [
+    [/торт|кондитер|десерт/i, 'тортах и десертах'],
+    [/выпеч/i, 'домашней выпечке'],
+    [/цвет|букет/i, 'цветах и букетах'],
+    [/одежд|пошив/i, 'одежде и пошиве на заказ'],
+    [/мебел/i, 'мебели'],
+    [/украшен/i, 'украшениях ручной работы'],
+    [/космет/i, 'косметике'],
+    [/подар/i, 'подарках'],
+    [/ремонт/i, 'услугах по ремонту'],
+    [/достав/i, 'доставке товаров'],
+    [/изготов|заказ/i, 'изделиях на заказ'],
+    [/услуг/i, 'ваших услугах']
+  ];
+  const matchedRule = directionRules.find(([pattern]) => pattern.test(informativeText));
+  return matchedRule ? matchedRule[1] : '';
 }
 
 document.getElementById('start').addEventListener('click', async () => {

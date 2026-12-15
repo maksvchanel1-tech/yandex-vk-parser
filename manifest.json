@@ -5,7 +5,8 @@
   "description": "Находит компании с ВКонтакте, у которых не указан сайт, и сохраняет контакты локально.",
   "permissions": [
     "storage",
-    "tabs"
+    "tabs",
+    "scripting"
   ],
   "host_permissions": [
     "https://yandex.ru/maps/*",

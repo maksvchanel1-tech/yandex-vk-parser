@@ -246,6 +246,24 @@
     return null;
   }
 
+  function extractCommunityDescription() {
+    const roots = [...new Set([...getCommunityInfoRoots(), ...getVisibleInfoModals()])];
+    const sourceText = roots
+      .map((root) => root.innerText || root.textContent || '')
+      .join('\n');
+    const cleanedLines = sourceText
+      .split(/\n+/)
+      .map((line) => line.replace(/\s+/g, ' ').trim())
+      .filter((line) => line
+        && !/^https?:\/\//i.test(line)
+        && !/^(?:телефон|адрес|сайт|подробнее|подробная информация|ещё|еще)\s*:?$/i.test(line)
+        && !/^\+?[\d\s().-]{7,}$/.test(line))
+      .map((line) => line.replace(/https?:\/\/\S+/gi, '').trim())
+      .filter(Boolean);
+
+    return cleanedLines.join(' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+  }
+
   function sendCloseRequest() {
     chrome.runtime.sendMessage({ action: 'CLOSE_VK_CHECKER_TAB' }, () => {
       void chrome.runtime.lastError;
@@ -269,6 +287,8 @@
     }
 
     await expandCommunityInfo();
+    const vkDescription = extractCommunityDescription();
+    console.log('[VK Checker] Описание сообщества (до 200 символов):', vkDescription);
     const externalWebsite = findExternalWebsite();
     console.log('[VK Checker] Итог проверки сайта:', externalWebsite ? `сайт найден: ${externalWebsite}` : 'сайт не найден');
 
@@ -283,6 +303,7 @@
         console.log('[VK Checker] Решение: удалил компанию, найден внешний сайт', { name: currentLead.name, website: externalWebsite });
       } else {
         currentLead.vkChecked = true;
+        currentLead.vkDescription = vkDescription;
         console.log('[VK Checker] Решение: оставил компанию, сайт в описании и контактах не найден', currentLead.name);
       }
       await chrome.storage.local.set({ leads });

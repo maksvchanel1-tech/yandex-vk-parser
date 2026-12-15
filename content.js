@@ -8,8 +8,33 @@ function hasUncheckedCards(checkedSet) {
     });
 }
 
-async function scrollListForMoreResults(scrollBox, checkedSet, initialCards) {
+function getRealScrollContainer() {
+  const startingElement = document.querySelector('.search-snippet-view__body[data-id]')
+    || document.querySelector('.search-list-view__list');
+
+  for (let element = startingElement; element; element = element.parentElement) {
+    if (element.scrollHeight > element.clientHeight + 50) return element;
+  }
+
+  const scrollContainers = Array.from(document.querySelectorAll('.scroll__container'))
+    .filter((element) => element.scrollHeight > element.clientHeight + 50)
+    .sort((first, second) => second.scrollHeight - first.scrollHeight);
+
+  return scrollContainers[0] || null;
+}
+
+function signalScroll(box) {
+  box.dispatchEvent(new Event('scroll', { bubbles: true }));
+  box.dispatchEvent(new WheelEvent('wheel', { deltaY: 1200, bubbles: true }));
+}
+
+async function scrollListForMoreResults(checkedSet, initialCards) {
   const maxAdditionalAttempts = 4;
+  const box = getRealScrollContainer();
+  if (!box) {
+    console.warn('[Parser] Не найден реальный прокручиваемый контейнер списка');
+    return true;
+  }
 
   for (let attempt = 0; attempt <= maxAdditionalAttempts; attempt += 1) {
     const cards = attempt === 0
@@ -21,14 +46,18 @@ async function scrollListForMoreResults(scrollBox, checkedSet, initialCards) {
       lastCard.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
 
-    scrollBox.scrollTop += 1000;
-    scrollBox.dispatchEvent(new Event('scroll', { bubbles: true }));
-    scrollBox.dispatchEvent(new WheelEvent('wheel', { deltaY: 800, bubbles: true }));
+    if (attempt === 0) {
+      box.scrollTop = box.scrollHeight;
+      signalScroll(box);
+    } else {
+      box.scrollTop -= 200;
+      await sleep(300);
+      box.scrollTop = box.scrollHeight;
+      signalScroll(box);
+    }
 
-    const isInitialScroll = attempt === 0;
-    const waitTime = isInitialScroll ? 2200 : 2000;
-    console.log(`[Parser] Скролл списка ${attempt + 1}/${maxAdditionalAttempts + 1}, ожидание ${waitTime} мс`);
-    await sleep(waitTime);
+    console.log(`[Parser] Скролл реального контейнера вниз, попытка ${attempt + 1}/${maxAdditionalAttempts + 1}`);
+    await sleep(2000);
 
     if (hasUncheckedCards(checkedSet)) {
       console.log('[Parser] Обнаружены новые непроверенные карточки после прокрутки');
@@ -36,7 +65,7 @@ async function scrollListForMoreResults(scrollBox, checkedSet, initialCards) {
     }
 
     if (attempt < maxAdditionalAttempts) {
-      console.log(`[Parser] Новых data-id пока нет, повторная попытка ${attempt + 1}/${maxAdditionalAttempts}`);
+      console.log(`[Parser] Новых data-id нет; повторно дёргаю контейнер вверх-вниз (${attempt + 1}/${maxAdditionalAttempts})`);
     }
   }
 
@@ -145,16 +174,8 @@ async function loop() {
         continue;
       } else {
         // Видимые карточки закончились — скроллим левый список вниз
-        const scrollBox =
-          document.querySelector('.scroll__container') ||
-          document.querySelector('.search-list-view__list');
-
-        if (scrollBox) {
-          const moreResultsFound = await scrollListForMoreResults(scrollBox, checkedSet, cards);
-          if (!moreResultsFound) continue;
-        } else {
-          await sleep(1000);
-        }
+        const moreResultsFound = await scrollListForMoreResults(checkedSet, cards);
+        if (!moreResultsFound) continue;
       }
     }
 

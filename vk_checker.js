@@ -3,15 +3,21 @@
   const excludedDomains = [
     'vk.com',
     'vk.ru',
+    'vk.cc',
     't.me',
+    'telegram.me',
     'wa.me',
-    'whatsapp',
+    'whatsapp.com',
     'ok.ru',
-    'yandex',
-    'youtube',
-    'instagram',
-    'avito'
+    'yandex.ru',
+    'youtube.com',
+    'instagram.com',
+    'avito.ru',
+    '2gis.ru'
   ];
+  const urlTextPattern = /^https?:\/\//i;
+  const domainTextPattern = /^(?:www\.)?[a-z0-9-]+\.(?:ru|рф|com|net|org|site|online|store|shop|su|pro)(?:\/|$)/i;
+  const wallSelector = '#wall, [id*="wall"], [class*="wall"]';
 
   function getCommunityInfoRoots() {
     const selectors = [
@@ -34,14 +40,33 @@
     selectors.forEach((selector) => {
       document.querySelectorAll(selector).forEach((element) => roots.add(element));
     });
-    return Array.from(roots).filter((element) => !element.closest('#wall, [id*="wall"], [class*="wall"]'));
+
+    const moreButtons = Array.from(document.querySelectorAll('button, a, [role="button"], div'))
+      .filter((element) => isVisible(element)
+        && /^(ещё|еще|подробнее|подробная информация)(\b|…|\.\.\.)?$/i.test((element.innerText || element.textContent || '').trim()));
+    moreButtons.forEach((button) => {
+      let container = button.parentElement;
+      for (let level = 0; container && level < 5; level += 1, container = container.parentElement) {
+        if (container.closest(wallSelector)) break;
+        const text = container.innerText || container.textContent || '';
+        if (text.length > 5000) break;
+        if (level >= 1 && text.trim().length > 40) {
+          roots.add(container);
+          break;
+        }
+      }
+    });
+
+    return Array.from(roots).filter((element) => isVisible(element)
+      && !element.closest(wallSelector));
   }
 
   function getVisibleInfoModals() {
-    return Array.from(document.querySelectorAll('[role="dialog"], .vkuiModalRoot, [class*="ModalRoot"]'))
+    return Array.from(document.querySelectorAll(
+      '[role="dialog"], .popup_box_container, .vkuiModalPage, .vkuiPopoutWrapper, .vkuiModalRoot, [class*="ModalRoot"]'
+    ))
       .filter((element) => element.getClientRects().length > 0
-        && /подроб|информац|описан|контакт|сайт/i.test(element.innerText || element.textContent || '')
-        && !element.closest('#wall, [id*="wall"], [class*="wall"]'));
+        && !element.closest(wallSelector));
   }
 
   function isVisible(element) {
@@ -49,64 +74,116 @@
   }
 
   async function expandCommunityInfo() {
-    const roots = [...getCommunityInfoRoots(), ...getVisibleInfoModals()];
-    const detailsButton = roots.flatMap((root) => Array.from(root.querySelectorAll('button, a, [role="button"]')))
-      .find((element) => isVisible(element) && /^(подробнее|подробная информация|ещё|еще)(\b|…|\.\.\.)/i.test(element.textContent.trim()));
+    const existingModal = getVisibleInfoModals().find((element) =>
+      /подробная информация/i.test(element.innerText || element.textContent || '')
+    );
+    if (existingModal) {
+      console.log('[VK Checker] Уже открыто окно «Подробная информация»');
+      return;
+    }
 
-    if (!detailsButton) return;
-    console.log('[VK Checker] Раскрываю подробную информацию сообщества');
+    const roots = getCommunityInfoRoots();
+    const detailsButton = roots.flatMap((root) => Array.from(root.querySelectorAll('button, a, [role="button"]')))
+      .find((element) => isVisible(element) && /^(ещё|еще|подробнее|подробная информация)(\b|…|\.\.\.)?$/i.test(element.textContent.trim()));
+
+    if (!detailsButton) {
+      console.log('[VK Checker] Кнопка «Ещё» в правом блоке не найдена');
+      return;
+    }
+    console.log('[VK Checker] Нажимаю кнопку «Ещё» / подробной информации');
     detailsButton.click();
-    await pause(800);
+    await pause(1000);
+  }
+
+  function decodeRepeatedly(value) {
+    let decoded = value;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const next = decodeURIComponent(decoded.replace(/\+/g, '%20'));
+        if (next === decoded) break;
+        decoded = next;
+      } catch (error) {
+        break;
+      }
+    }
+    return decoded;
+  }
+
+  function getUrlCandidates(value) {
+    const decoded = decodeRepeatedly(value.trim());
+    const candidates = [];
+    const awayTarget = decoded.match(/away\.php\?[^\s#]*\bto=([^&#\s]+)/i);
+    if (awayTarget) candidates.push(decodeRepeatedly(awayTarget[1]));
+    const urlMatches = decoded.match(/https?:\/\/[^\s"'<>]+/gi) || [];
+    candidates.push(...urlMatches);
+
+    const bareDomainMatches = decoded.match(/(?:^|[\s(])((?:www\.)?[a-z0-9-]+\.(?:ru|рф|com|net|org|site|online|store|shop|su|pro)(?:\/[^\s"'<>]*)?)/gi) || [];
+    bareDomainMatches.forEach((match) => candidates.push(match.trim().replace(/^[\s(]+/, '')));
+    return [...new Set(candidates.map((candidate) => candidate.replace(/[),.;]+$/, '')))];
+  }
+
+  function isExcludedTarget(candidate) {
+    try {
+      const hostname = new URL(/^https?:\/\//i.test(candidate) ? candidate : `https://${candidate}`).hostname.toLowerCase();
+      return excludedDomains.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`));
+    } catch (error) {
+      return true;
+    }
   }
 
   function getExternalTarget(link) {
     const rawHref = link.getAttribute('href') || link.href || '';
-    let target = rawHref;
+    if (!rawHref) return null;
+    const decodedHref = decodeRepeatedly(rawHref);
+    const isAwayLink = /away\.php\?[^#]*\bto=/i.test(decodedHref);
+    const hasWebUrl = /https?:\/\//i.test(decodedHref);
+    if (!isAwayLink && !hasWebUrl) return null;
 
-    try {
-      const parsed = new URL(rawHref, window.location.href);
-      if (/away\.php$/i.test(parsed.pathname)) {
-        target = parsed.searchParams.get('to') || rawHref;
-        try {
-          target = decodeURIComponent(target);
-        } catch (error) {
-          // Оставляем исходное значение, если параметр уже декодирован некорректно.
-        }
-      } else {
-        target = parsed.href;
-      }
-    } catch (error) {
-      // Далее проверим текст URL регулярным выражением.
+    const candidates = getUrlCandidates(decodedHref);
+    console.log('[VK Checker] Кандидат ссылки:', { href: rawHref, decoded: decodedHref, targets: candidates });
+    const externalCandidate = candidates.find((candidate) => !isExcludedTarget(candidate));
+    if (externalCandidate) {
+      console.log('[VK Checker] Внешний сайт найден в ссылке:', externalCandidate);
+      return externalCandidate;
     }
+    return null;
+  }
 
-    const match = target.match(/https?:\/\/[^\s"'<>]+/i);
-    const candidate = (match ? match[0] : target).replace(/[),.;]+$/, '');
-    try {
-      const hostname = new URL(candidate).hostname.toLowerCase();
-      const excluded = excludedDomains.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`));
-      return excluded ? null : candidate;
-    } catch (error) {
-      return null;
-    }
+  function getVisibleTextCandidates(root) {
+    const candidates = [];
+    root.querySelectorAll('span, a, div').forEach((element) => {
+      if (!isVisible(element) || element.closest(wallSelector)) return;
+      const text = (element.innerText || element.textContent || '').trim().replace(/\s+/g, ' ');
+      if (!text || text.length > 300) return;
+      if (urlTextPattern.test(text) || domainTextPattern.test(text)) candidates.push({ element, text });
+    });
+    return candidates;
   }
 
   function findExternalWebsite() {
-    const roots = [...getCommunityInfoRoots(), ...getVisibleInfoModals()];
-    const seenRoots = new Set(roots);
-    for (const root of seenRoots) {
+    const roots = [...new Set([...getCommunityInfoRoots(), ...getVisibleInfoModals()])];
+    const candidateTexts = [];
+
+    for (const root of roots) {
       for (const link of root.querySelectorAll('a[href]')) {
+        if (link.closest(wallSelector)) continue;
         const externalTarget = getExternalTarget(link);
         if (externalTarget) return externalTarget;
       }
 
-      const text = root.innerText || root.textContent || '';
-      const urls = text.match(/https?:\/\/[^\s"'<>]+/gi) || [];
-      for (const url of urls) {
-        const fakeLink = { href: url, getAttribute: () => url };
-        const externalTarget = getExternalTarget(fakeLink);
-        if (externalTarget) return externalTarget;
+      for (const candidate of getVisibleTextCandidates(root)) {
+        candidateTexts.push(candidate.text);
+        const targets = getUrlCandidates(candidate.text);
+        console.log('[VK Checker] Кандидат текстового элемента:', candidate.text, '=>', targets);
+        const externalTarget = targets.find((target) => !isExcludedTarget(target));
+        if (externalTarget) {
+          console.log('[VK Checker] Внешний сайт найден в тексте:', externalTarget);
+          return externalTarget;
+        }
       }
     }
+
+    console.log('[VK Checker] Кандидаты видимого текста:', candidateTexts);
     return null;
   }
 
@@ -134,7 +211,7 @@
 
     await expandCommunityInfo();
     const externalWebsite = findExternalWebsite();
-    console.log('[VK Checker] Внешний сайт в информации сообщества:', externalWebsite || 'не найден');
+    console.log('[VK Checker] Итог проверки сайта:', externalWebsite ? `сайт найден: ${externalWebsite}` : 'сайт не найден');
 
     state = await chrome.storage.local.get({ vkChecking: false, leads: [] });
     if (state.vkChecking !== true) return;
@@ -144,10 +221,10 @@
     if (currentLead) {
       if (externalWebsite) {
         leads = leads.filter((item) => item.vkUrl !== currentLead.vkUrl);
-        console.log('[VK Checker] Компания удалена из базы, так как у неё уже есть сайт:', currentLead.name);
+        console.log('[VK Checker] Решение: удалил компанию, найден внешний сайт', { name: currentLead.name, website: externalWebsite });
       } else {
         currentLead.vkChecked = true;
-        console.log('[VK Checker] Компания отмечена как проверенная:', currentLead.name);
+        console.log('[VK Checker] Решение: оставил компанию, сайт в описании и контактах не найден', currentLead.name);
       }
       await chrome.storage.local.set({ leads });
     }

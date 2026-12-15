@@ -98,13 +98,11 @@
   }
 
   async function expandCommunityInfo() {
-    const existingModal = getVisibleInfoModals().find((element) =>
+    await pause(1500);
+
+    const findDetailsModal = () => getVisibleInfoModals().find((element) =>
       /подробная информация/i.test(element.innerText || '')
     );
-    if (existingModal) {
-      console.log('[VK Checker] Уже открыто окно «Подробная информация»');
-      return;
-    }
 
     const roots = getCommunityInfoRoots();
     const detailsButtons = [...new Set(roots.flatMap((root) => Array.from(root.querySelectorAll('button, a, [role="button"]'))))]
@@ -113,13 +111,29 @@
         && !isTopHeaderMoreButton(element));
     const detailsButton = detailsButtons[detailsButtons.length - 1];
 
-    if (!detailsButton) {
-      console.log('[VK Checker] Нижняя кнопка «Ещё» в блоке информации не найдена');
-      return;
+    if (!findDetailsModal()) {
+      if (!detailsButton) {
+        console.log('[VK Checker] Нижняя кнопка «Ещё» в блоке информации не найдена');
+      } else {
+        console.log('[VK Checker] Нажимаю нижнюю кнопку «Ещё» в блоке информации', detailsButton);
+        detailsButton.click();
+      }
     }
-    console.log('[VK Checker] Нажимаю нижнюю кнопку «Ещё» в блоке информации', detailsButton);
-    detailsButton.click();
-    await pause(1000);
+
+    await pause(1200);
+    const startedAt = Date.now();
+    while (!findDetailsModal() && Date.now() - startedAt < 6000) {
+      await pause(250);
+    }
+
+    const modal = findDetailsModal();
+    if (modal) {
+      console.log('[VK Checker] Окно «Подробная информация» открыто');
+      return modal;
+    }
+
+    console.warn('[VK Checker] Окно «Подробная информация» не открылось');
+    return null;
   }
 
   function findExternalWebsite() {
@@ -177,38 +191,52 @@
     return cleanedLines.join(' ').replace(/\s+/g, ' ').trim().slice(0, 200);
   }
 
-  function extractCommunityContact(vkUrl) {
-    const roots = [...new Set([...getVisibleInfoModals(), ...getCommunityInfoRoots()])];
-    const contactHeadings = roots.flatMap((root) => Array.from(root.querySelectorAll('div, span, h2, h3, strong')))
-      .filter((element) => isVisible(element) && /^контакты(?:\s+\d+)?(?:\s|$)/i.test((element.innerText || '').trim()));
+  function extractCommunityContact(vkUrl, modal) {
+    if (!modal || !isVisible(modal)) {
+      console.log('[VK Checker] Поиск контакта пропущен: модальное окно не открыто');
+      return null;
+    }
 
-    for (const heading of contactHeadings) {
-      let section = heading.parentElement;
-      for (let level = 0; section && level < 5; level += 1, section = section.parentElement) {
-        if (section.closest(wallSelector)) break;
-        const profileLink = Array.from(section.querySelectorAll('a[href]')).find((link) => {
-          if (!isVisible(link)) return false;
-          try {
-            const target = new URL(link.href, window.location.href);
-            const group = new URL(vkUrl, window.location.href);
-            if (target.origin !== group.origin || target.href.replace(/\/$/, '') === group.href.replace(/\/$/, '')) return false;
-            return !/(?:club|public|event|app|wall|photo|video|away\.php|write)/i.test(target.pathname + target.search);
-          } catch (error) {
-            return false;
-          }
-        });
+    const elements = Array.from(modal.querySelectorAll('*'));
+    const contactHeadingCandidates = elements.filter((element) => isVisible(element)
+      && /^контакты(?:\s+\d+)?(?:\s|$)/i.test((element.innerText || '').trim()));
+    const contactHeading = contactHeadingCandidates
+      .sort((first, second) => (first.innerText || '').trim().length - (second.innerText || '').trim().length)[0];
 
-        if (profileLink) {
-          const contactUrl = new URL(profileLink.href, window.location.href).href;
-          console.log('[VK Checker] Контакт из секции «Контакты» найден:', contactUrl);
-          return contactUrl;
-        }
+    if (!contactHeading) {
+      console.log('[VK Checker] Заголовок «Контакты» в окне подробной информации не найден');
+      return null;
+    }
 
-        if (level >= 2 && /^контакты(?:\s+\d+)?(?:\s|$)/i.test((section.innerText || '').trim())) break;
+    const contactHeadingIndex = elements.indexOf(contactHeading);
+    const historyHeadingIndex = elements.findIndex((element, index) => index > contactHeadingIndex
+      && isVisible(element)
+      && /^история сообщества(?:\s|$)/i.test((element.innerText || '').trim()));
+    const sectionEndIndex = historyHeadingIndex === -1 ? elements.length : historyHeadingIndex;
+    const sectionElements = elements.slice(contactHeadingIndex + 1, sectionEndIndex);
+    const links = sectionElements.flatMap((element) => element.matches('a[href]') ? [element] : []);
+    const groupUrl = new URL(vkUrl, window.location.href);
+    const forbiddenPath = /\/(?:album|photo|video|wall|topic|board|market|club|public|event|app|away\.php|write|audios|docs)(?:\/|$)/i;
+
+    for (const link of links) {
+      if (!isVisible(link)) continue;
+
+      try {
+        const profileUrl = new URL(link.href, window.location.href);
+        const host = profileUrl.hostname.toLowerCase();
+        if (!/(?:^|\.)vk\.(?:com|ru)$/.test(host)) continue;
+        if (profileUrl.href.replace(/\/$/, '') === groupUrl.href.replace(/\/$/, '')) continue;
+        if (forbiddenPath.test(profileUrl.pathname)) continue;
+
+        const contactUrl = profileUrl.href;
+        console.log('[VK Checker] Сохранен контакт:', contactUrl);
+        return contactUrl;
+      } catch (error) {
+        console.warn('[VK Checker] Не удалось разобрать ссылку контакта:', link.href, error);
       }
     }
 
-    console.log('[VK Checker] Секция «Контакты» не содержит подходящей ссылки на профиль');
+    console.log('[VK Checker] В секции «Контакты» не найден профиль человека');
     return null;
   }
 
@@ -283,9 +311,9 @@
       return;
     }
 
-    await expandCommunityInfo();
+    const detailsModal = await expandCommunityInfo();
     const vkDescription = extractCommunityDescription();
-    const contactUrl = extractCommunityContact(lead.vkUrl);
+    const contactUrl = extractCommunityContact(lead.vkUrl, detailsModal);
     console.log('[VK Checker] Описание сообщества (до 200 символов):', vkDescription);
     const externalWebsite = findExternalWebsite();
     console.log('[VK Checker] Итог проверки сайта:', externalWebsite ? `сайт найден: ${externalWebsite}` : 'сайт не найден');

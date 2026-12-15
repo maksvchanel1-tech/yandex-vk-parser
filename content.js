@@ -28,35 +28,79 @@ function signalScroll(box) {
   box.dispatchEvent(new WheelEvent('wheel', { deltaY: 1200, bubbles: true }));
 }
 
-async function scrollListForMoreResults(checkedSet, initialCards) {
-  const maxAdditionalAttempts = 4;
-  const box = getRealScrollContainer();
-  if (!box) {
-    console.warn('[Parser] Не найден реальный прокручиваемый контейнер списка');
-    return true;
+function findLoadingIndicator() {
+  return Array.from(document.querySelectorAll('div, span, p'))
+    .find((element) => element.getClientRects().length > 0
+      && (element.textContent || '').trim() === 'Загрузка...');
+}
+
+async function dragCustomScrollbarDown() {
+  const thumb = document.querySelector('.scroll__scrollbar-thumb');
+  const track = document.querySelector('.scroll__scrollbar-track');
+  if (!thumb || !track) return false;
+
+  const rect = thumb.getBoundingClientRect();
+  const trackRect = track.getBoundingClientRect();
+  const clientX = rect.left + 3;
+  const startY = rect.top + 10;
+  const targetY = Math.max(startY, Math.min(rect.top + 175, trackRect.bottom - 5));
+  const stepCount = 4;
+
+  const dispatchMouseEvent = (target, type, clientY) => target.dispatchEvent(new MouseEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    view: window,
+    clientX,
+    clientY
+  }));
+
+  dispatchMouseEvent(thumb, 'mousedown', startY);
+  dispatchMouseEvent(document, 'mousedown', startY);
+
+  for (let step = 1; step <= stepCount; step += 1) {
+    const clientY = startY + ((targetY - startY) * step / stepCount);
+    dispatchMouseEvent(thumb, 'mousemove', clientY);
+    dispatchMouseEvent(document, 'mousemove', clientY);
+    await sleep(50);
   }
 
-  for (let attempt = 0; attempt <= maxAdditionalAttempts; attempt += 1) {
+  dispatchMouseEvent(thumb, 'mouseup', targetY);
+  dispatchMouseEvent(document, 'mouseup', targetY);
+  return true;
+}
+
+async function scrollListForMoreResults(checkedSet, initialCards) {
+  const maxAttempts = 5;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const cards = attempt === 0
       ? initialCards
       : Array.from(document.querySelectorAll('.search-snippet-view__body[data-id]'));
     const lastCard = cards[cards.length - 1];
+    const loadingIndicator = findLoadingIndicator();
 
-    if (lastCard) {
+    if (loadingIndicator) {
+      loadingIndicator.scrollIntoView({ block: 'end' });
+    } else if (lastCard) {
       lastCard.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
 
-    if (attempt === 0) {
-      box.scrollTop = box.scrollHeight;
-      signalScroll(box);
+    const thumb = document.querySelector('.scroll__scrollbar-thumb');
+    const track = document.querySelector('.scroll__scrollbar-track');
+    if (thumb && track) {
+      const dragged = await dragCustomScrollbarDown();
+      if (!dragged) console.warn('[Parser] Не удалось перетащить ползунок Яндекс Карт');
     } else {
-      box.scrollTop -= 200;
-      await sleep(300);
+      const box = getRealScrollContainer();
+      if (!box) {
+        console.warn('[Parser] Не найден ползунок или контейнер прокрутки списка');
+        return true;
+      }
       box.scrollTop = box.scrollHeight;
       signalScroll(box);
     }
 
-    console.log(`[Parser] Скролл реального контейнера вниз, попытка ${attempt + 1}/${maxAdditionalAttempts + 1}`);
+    console.log(`[Parser] Перетаскивание кастомного скроллбара, попытка ${attempt + 1}/${maxAttempts}`);
     await sleep(2000);
 
     if (hasUncheckedCards(checkedSet)) {
@@ -64,8 +108,8 @@ async function scrollListForMoreResults(checkedSet, initialCards) {
       return true;
     }
 
-    if (attempt < maxAdditionalAttempts) {
-      console.log(`[Parser] Новых data-id нет; повторно дёргаю контейнер вверх-вниз (${attempt + 1}/${maxAdditionalAttempts})`);
+    if (attempt < maxAttempts - 1) {
+      console.log(`[Parser] Новых непроверенных data-id нет; повторяю перетаскивание (${attempt + 1}/${maxAttempts})`);
     }
   }
 

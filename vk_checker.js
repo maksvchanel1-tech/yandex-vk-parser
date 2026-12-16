@@ -22,7 +22,11 @@
     'vk.company',
     'rustore.ru',
     'dzen.ru',
-    'viber.com'
+    'viber.com',
+    'max.ru',
+    'web.max.ru',
+    'gosuslugi.ru',
+    'knd.gov.ru'
   ];
   const wallSelector = '#wall, [id*="wall"], [class*="wall"]';
 

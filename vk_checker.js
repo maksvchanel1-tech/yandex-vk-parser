@@ -262,23 +262,42 @@
     const isDialog = Boolean(document.querySelector('[role="dialog"], .im-page, .im-chat-input--text, .im_editable'));
     if (!urlMatchesTarget(window.location.href, pending.url) && !isDialog) return;
 
-    console.log('[VK Checker] Подготовка сообщения в диалоге');
-    await pause(1500);
+    // Поле ввода ищем только внутри открытого окна личного диалога/мессенджера,
+    // чтобы не вставить текст в комментарий под постом на стене.
+    const findDialogInput = () => {
+      const dialogRoots = Array.from(document.querySelectorAll('[role="dialog"], .MailBox, .vkuiModalPage, .im-chat-input'))
+        .filter((root) => isVisible(root) && !root.closest(wallSelector));
+      for (const root of dialogRoots) {
+        const candidates = root.matches('div[role="textbox"], textarea, [contenteditable="true"]')
+          ? [root]
+          : Array.from(root.querySelectorAll('div[role="textbox"], textarea, [contenteditable="true"]'));
+        const input = candidates.find((element) => isVisible(element) && !element.closest(wallSelector));
+        if (input) return input;
+      }
+      return null;
+    };
 
-    const writeButton = Array.from(document.querySelectorAll('button, a, [role="button"], span'))
-      .find((element) => isVisible(element)
-        && /^(написать сообщение|написать)$/i.test((element.innerText || '').trim()));
-    if (writeButton && !document.querySelector('div[role="textbox"], textarea, .im-chat-input--text, .im_editable')) {
-      writeButton.click();
+    console.log('[VK Checker] Подготовка сообщения в личном диалоге');
+    await pause(1200);
+
+    let msgBtn = null;
+    try {
+      msgBtn = document.querySelector('button[aria-label="Написать сообщение"], a[aria-label="Написать сообщение"], button:has(.vkuiIcon--message_outline_20)');
+    } catch (error) {
+      msgBtn = document.querySelector('button[aria-label="Написать сообщение"], a[aria-label="Написать сообщение"]');
+    }
+    if (msgBtn) {
+      console.log('[VK Checker] Нажимаю кнопку «Написать сообщение»', msgBtn);
+      msgBtn.click();
       await pause(1000);
+    } else {
+      console.warn('[VK Checker] Кнопка «Написать сообщение» не найдена');
     }
 
-    const input = document.querySelector('div[role="textbox"]')
-      || document.querySelector('textarea')
-      || document.querySelector('.im-chat-input--text')
-      || document.querySelector('.im_editable');
+    const input = findDialogInput();
     if (!input) {
-      console.warn('[VK Checker] Поле ввода сообщения не найдено, оставляю pendingAutofill для повторной попытки');
+      console.warn('[VK Checker] Поле ввода личного диалога не найдено, текст остаётся в буфере обмена, вставка отменена');
+      await chrome.storage.local.remove('pendingAutofill');
       return;
     }
 
@@ -286,7 +305,7 @@
     document.execCommand('insertText', false, pending.text);
     input.dispatchEvent(new InputEvent('input', { bubbles: true }));
     await chrome.storage.local.remove('pendingAutofill');
-    console.log('[VK Checker] Текст вставлен в поле сообщения, отправка не выполнялась');
+    console.log('[VK Checker] Текст вставлен в поле личного сообщения, отправка не выполнялась');
   }
 
   function sendCloseRequest() {

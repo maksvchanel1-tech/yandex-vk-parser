@@ -17,7 +17,8 @@
   const CRM_GEMINI_TIMEOUT_MS = 20000;
 
   // Прямой отказ — снимаем 60 баллов и ставим высокую уверенность.
-  const REJECTION_HARD = /(не\s*интересн\w*|не\s*нужн\w*|не\s*актуальн\w*|не\s*занима\w*|не\s*требует\w*|не\s*надо|отказ\w*|не\s*планир\w*|не\s*хотим|не\s*будем|не\s*рассматрива\w*|не\s*для\s*нас|нет,?\s*спасибо|спасибо,?\s*не\s*надо|не\s*наш\s*профиль)/i;
+  // «Да я и сам умею» — тоже прямой отказ (клиент сделает сайт сам).
+  const REJECTION_HARD = /(не\s*интересн\w*|не\s*нужн\w*|не\s*актуальн\w*|не\s*занима\w*|не\s*требует\w*|не\s*надо|отказ\w*|не\s*планир\w*|не\s*хотим|не\s*будем|не\s*рассматрива\w*|не\s*для\s*нас|нет,?\s*спасибо|спасибо,?\s*не\s*надо|не\s*наш\s*профиль|я\s*и\s*сам\s*умею|я\s*сам\s*умею|сам\s*умею)/i;
   // Мягкий отказ (причина) — снимаем 35 баллов.
   const REJECTION_SOFT = /(уже\s*есть\s*сайт|сайт\s*уже\s*есть|есть\s*свой\s*сайт|сайт\s*есть|работаем\s*с\s*другим\w*|есть\s*подрядчик|есть\s*свой\s*человек|делает\s*друг\w*|есть\s*кому\s*делать)/i;
   // Интерес: вопросы про цену, сроки, примеры, функционал.
@@ -31,6 +32,7 @@
   const CRM_SILENCE_DAYS_LIMIT = 7;
   const CRM_SILENCE_PENALTY = 40;
   const CRM_SILENCE_REASON = 'Клиент не отвечает более 7 дней';
+  const CRM_SILENCE_REASON_BOT = 'Клиент не отвечает более 7 дней (ответы бота проигнорированы)';
   const INTEREST_FEATURES = /(функционал\w*|каталог|корзин\w*|что\s*входит|как\s*это\s*работает|оплат[ауы]|доставк\w*|личный\s*кабинет|админк\w*|интеграц\w*|форм[аы]\s*заявк\w*)/i;
   const INTEREST_INITIATIVE = /(хочу|нужен\s*сайт|нужна\s*страница|нужен\s*лендинг|заказать|оформить|давайте\s*попробуем|готов\w*\s*обсуд\w*|интересн\w*,?\s*расскаж\w*|расскажите\s*подробнее|пришлите\s*кп|вышлите\s*кп|что\s*предлагаете)/i;
   // Возражения (не отказ).
@@ -51,7 +53,14 @@
     /наш\s+график\s+работы/i,
     /добро\s+пожаловать/i,
     /рады\s+приветствовать/i,
-    /это\s+автоматическ\w+\s+сообщени/i
+    /это\s+автоматическ\w+\s+сообщени/i,
+    // Автоответчики «Открытых линий» (Битрикс24 и аналоги)
+    /открыт(ую|ая|ой|а)\s+лини/i,
+    /ответит\s+первый\s+освободивш/i,
+    /оцените\s+качество\s+обслуживания/i,
+    /отправьте:?\s*1/i,
+    /1\s*[-–—]\s*хорошо,?\s*0\s*[-–—]\s*плохо/i,
+    /спасибо,?\s*что\s+обратил/i
   ];
 
   function crmClamp(value, min, max) {
@@ -169,6 +178,44 @@
     return { message: null, daysAgo: null, silentTooLong: false };
   }
 
+  // Сообщение игнорируется как бот/автоответчик (включая авто-приветствие при открытии диалога).
+  function crmIsIgnoredBotMessage(messages, index) {
+    const list = Array.isArray(messages) ? messages : [];
+    const message = list[index];
+    if (!message || message.direction !== 'incoming') return false;
+    if (crmIsBotMessage(message.text)) return true;
+    return crmIsWelcomeBotDialogue(list) && index < crmGetFirstOutgoingIndex(list);
+  }
+
+  // Последнее ЖИВОЕ сообщение диалога: сообщения ботов/автоответчиков в конце переписки игнорируются.
+  function crmGetLastLiveMessage(messages) {
+    const list = Array.isArray(messages) ? messages : [];
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      if (crmIsIgnoredBotMessage(list, index)) continue;
+      return { message: list[index], index };
+    }
+    return { message: null, index: -1 };
+  }
+
+  // «Молчун» по последнему ЖИВОМУ сообщению: если оно исходящее от нас и с его даты прошло
+  // больше 7 дней — это отказ, даже если после него пришли автоответы бота/Открытой линии.
+  function crmGetLiveSilence(messages) {
+    const list = Array.isArray(messages) ? messages : [];
+    const live = crmGetLastLiveMessage(list);
+    const ignoredBotsAfter = live.index >= 0 ? list.length - 1 - live.index : list.length;
+    if (!live.message) {
+      return { lastLiveMessage: null, lastIsOutgoing: false, lastDaysAgo: null, silentTooLong: false, ignoredBotsAfter };
+    }
+    const lastIsOutgoing = live.message.direction === 'outgoing';
+    const lastDaysAgo = lastIsOutgoing ? crmNormalizeDaysAgo(live.message.daysAgo) : null;
+    const silentTooLong = lastIsOutgoing && lastDaysAgo !== null && lastDaysAgo > CRM_SILENCE_DAYS_LIMIT;
+    return { lastLiveMessage: live.message, lastIsOutgoing, lastDaysAgo, silentTooLong, ignoredBotsAfter };
+  }
+
+  function crmGetSilenceReason(liveSilence) {
+    return liveSilence && liveSilence.ignoredBotsAfter > 0 ? CRM_SILENCE_REASON_BOT : CRM_SILENCE_REASON;
+  }
+
   // ===== Встроенный локальный анализатор (работает без сети) =====
 
   function crmAnalyzeLocally(client) {
@@ -203,25 +250,29 @@
           : 'Сообщений в переписке не найдено.';
 
     const silence = crmGetLastMessage(messages);
+    const liveSilence = crmGetLiveSilence(messages);
 
     if (incoming.length === 0) {
       // Живых ответов клиента нет (молчание или только сообщения чат-бота/автоответчика).
-      // Если с даты нашего последнего исходящего прошло больше 7 дней — это «молчун», переносим в отказавшиеся.
+      // Смотрим на последнее ЖИВОЕ сообщение: если оно наше и старше 7 дней — «молчун», переносим в отказавшиеся.
       const outgoingSilence = crmGetLastOutgoingSilence(messages);
-      const silenceTooLong = silence.silentTooLong || outgoingSilence.silentTooLong;
-      const silenceDaysAgo = silence.silentTooLong ? silence.lastDaysAgo : outgoingSilence.daysAgo;
+      const silenceTooLong = liveSilence.silentTooLong || silence.silentTooLong || outgoingSilence.silentTooLong;
+      const silenceDaysAgo = liveSilence.silentTooLong
+        ? liveSilence.lastDaysAgo
+        : (silence.silentTooLong ? silence.lastDaysAgo : outgoingSilence.daysAgo);
+      const silenceReason = crmGetSilenceReason(liveSilence);
       if (silenceTooLong) {
         const silenceScore = crmClamp(CRM_BASE_SCORE - CRM_SILENCE_PENALTY, 0, 100);
         return {
           status: 'rejected',
           score: silenceScore,
           confidence: 0.95,
-          summary: `${dialogueSummary} Последнее сообщение отправлено ${silenceDaysAgo} дн. назад.`,
-          reason: CRM_SILENCE_REASON,
+          summary: `${dialogueSummary} Последнее живое сообщение отправлено ${silenceDaysAgo} дн. назад.`,
+          reason: silenceReason,
           positive,
-          negative: [CRM_SILENCE_REASON],
+          negative: [silenceReason],
           objections,
-          rejectionReason: CRM_SILENCE_REASON,
+          rejectionReason: silenceReason,
           nextAction: 'Перенести диалог в папку отказавшихся: клиент не отвечает более 7 дней',
           probability: null
         };
@@ -283,14 +334,15 @@
       negative.push(rejectionReason);
       reason = 'Клиент прямо отказался от предложения';
       nextAction = 'Не тратить время: перенести диалог в папку отказавшихся';
-    } else if (silence.silentTooLong) {
-      // Последним писал я, ответа нет больше 7 дней — «молчун», авто-перенос в отказавшиеся.
+    } else if (liveSilence.silentTooLong || silence.silentTooLong) {
+      // Последнее ЖИВОЕ сообщение — наше исходящее, ответа нет больше 7 дней — «молчун», авто-перенос в отказавшиеся.
+      const silenceReason = liveSilence.silentTooLong ? crmGetSilenceReason(liveSilence) : CRM_SILENCE_REASON;
       status = 'rejected';
       score -= CRM_SILENCE_PENALTY;
       confidence = 0.95;
-      rejectionReason = CRM_SILENCE_REASON;
-      negative.push(CRM_SILENCE_REASON);
-      reason = CRM_SILENCE_REASON;
+      rejectionReason = silenceReason;
+      negative.push(silenceReason);
+      reason = silenceReason;
       nextAction = 'Перенести диалог в папку отказавшихся: клиент не отвечает более 7 дней';
     } else if (softRejectionMatch && !lastHasQuestion) {
       status = 'rejected';
@@ -406,22 +458,25 @@
     const allIncomingText = incoming.map((message) => message.text).join(' \n ');
     const silence = crmGetLastMessage(messages);
     const outgoingSilence = crmGetLastOutgoingSilence(messages);
-    // Живых входящих нет, а последним входящим было сообщение бота — тишину считаем по нашему последнему исходящему.
+    const liveSilence = crmGetLiveSilence(messages);
+    // «Молчун» считается по последнему ЖИВОМУ сообщению: автоответы бота/Открытой линии в конце игнорируются.
     const botOnlySilence = incoming.length === 0 && outgoingSilence.silentTooLong;
+    const liveSilenceTooLong = liveSilence.silentTooLong || silence.silentTooLong || botOnlySilence;
 
-    if (silence.silentTooLong || botOnlySilence) {
-      // «Молчун»: последним писал я, ответа нет больше 7 дней → отказ с высокой уверенностью.
+    if (liveSilenceTooLong) {
+      // «Молчун»: последнее живое сообщение — наше, ответа нет больше 7 дней → отказ с высокой уверенностью.
       // Это единственное исключение из правила «молчание — не отказ».
+      const silenceReason = crmGetSilenceReason(liveSilence);
       if (source === 'gemini') {
         // ИИ не всегда знает про сроки — доводим штраф и статус правилом.
         score = crmClamp(score - CRM_SILENCE_PENALTY, 0, 100);
       }
       status = 'rejected';
       confidence = Math.max(confidence, 0.95);
-      rejectionReason = CRM_SILENCE_REASON;
-      reason = CRM_SILENCE_REASON;
+      rejectionReason = silenceReason;
+      reason = silenceReason;
       nextAction = 'Перенести диалог в папку отказавшихся: клиент не отвечает более 7 дней';
-      if (!negative.includes(CRM_SILENCE_REASON)) negative.push(CRM_SILENCE_REASON);
+      if (!negative.includes(silenceReason)) negative.push(silenceReason);
     } else {
       // 1) Живого ответа клиента нет (не ответил или писал только чат-бот/автоответчик) —
       // не отказ: статус waiting, базовые 30 баллов, выводы ИИ про «интерес» отбрасываем.
@@ -493,17 +548,17 @@
       'Проанализируй переписку и верни СТРОГО JSON без пояснений и без markdown.',
       '',
       'Правила классификации (нарушать нельзя):',
-      '1. status = "rejected" ТОЛЬКО при явном отказе клиента ("неинтересно", "не нужно", "не занимаюсь", "не актуально", "уже есть сайт", "работаем с другим"). Штраф к score: -60 за прямой отказ, -35 за мягкий. confidence >= 0.9.',
+      '1. status = "rejected" ТОЛЬКО при явном отказе клиента ("неинтересно", "не нужно", "не занимаюсь", "не актуально", "уже есть сайт", "работаем с другим", "я и сам умею"). Штраф к score: -60 за прямой отказ, -35 за мягкий. confidence >= 0.9.',
       '2. Простой вежливый ответ ("Спасибо!", "Хорошо", "Ок") без интереса — status = "waiting", НЕ отказ.',
       '3. Клиент вообще не ответил после нашего сообщения — status = "waiting", баллы не списываются, в отказ не переносить.',
       '4. Клиент спрашивает про цену, сроки, примеры, функционал — status = "interested", базовые 30 баллов плюс бонус +12..+20 за каждый вопрос.',
       '5. status = "success" только если клиент подтвердил заказ или оплату.',
       '6. Базовый score = 30. Итоговый score — целое число 0..100. status и score независимы.',
       '7. probability всегда null (статистики сделок ещё нет).',
-      '8. Если ПОСЛЕДНЕЕ сообщение отправлено нами и с него прошло БОЛЬШЕ 7 дней без ответа клиента — status = "rejected", confidence = 0.95, reason = "Клиент не отвечает более 7 дней", к score применить штраф -40.',
+      '8. Если ПОСЛЕДНЕЕ ЖИВОЕ сообщение отправлено нами (сообщения ботов/автоответчиков «Открытой линии» в конце переписки игнорируются: "Добро пожаловать в Открытую линию", "Вам ответит первый освободившийся менеджер", "Оцените качество обслуживания", "Отправьте: 1 - хорошо, 0 - плохо") и с него прошло БОЛЬШЕ 7 дней без ответа клиента — status = "rejected", confidence = 0.95, reason = "Клиент не отвечает более 7 дней (ответы бота проигнорированы)", к score применить штраф -40.',
       '9. Если последнее сообщение наше, но прошло 7 дней или меньше — status = "waiting" (ждёт ответа), в отказ не переносить.',
       '10. Согласие и живой интерес ("да", "давайте", "интересно", "сколько", "цена", "пример", "скиньте") — status = "interested".',
-      '11. Приветствие чат-бота/сообщества ВК при открытии диалога и любые автоответчики ("Здравствуйте, всегда рады видеть вас...", "Выберите пункт", "Нажмите кнопку", "Воспользуйтесь меню", "Бот-помощник", "Автоответчик", "Менеджер скоро ответит", "Спасибо за обращение", "Оставьте номер телефона", "Наш график работы") — НЕ инициатива и НЕ интерес клиента. Не считай такие сообщения живым ответом клиента и не начисляй за них баллы.',
+      '11. Приветствие чат-бота/сообщества ВК при открытии диалога и любые автоответчики ("Здравствуйте, всегда рады видеть вас...", "Выберите пункт", "Нажмите кнопку", "Воспользуйтесь меню", "Бот-помощник", "Автоответчик", "Менеджер скоро ответит", "Спасибо за обращение", "Оставьте номер телефона", "Наш график работы", "Добро пожаловать в Открытую линию", "Вам ответит первый освободившийся менеджер", "Оцените качество обслуживания", "Отправьте: 1 - хорошо, 0 - плохо", "Спасибо, что обратились в нашу компанию") — НЕ инициатива и НЕ интерес клиента. Не считай такие сообщения живым ответом клиента и не начисляй за них баллы.',
       '12. Если самое первое сообщение диалога — входящее (стандартный автоответчик при открытии чата ВК), после него идут только наши исходящие сообщения и новых ответов клиента ещё не было — status = "waiting", score = 30, первое сообщение НЕ считать инициативой клиента. Если с даты нашего последнего исходящего прошло больше 7 дней — status = "rejected", reason = "Клиент не отвечает более 7 дней".',
       '13. Если все входящие сообщения — шаблонные фразы чат-бота/автоответчика и живых ответов клиента нет — status = "waiting", score = 30 (или "rejected", если с даты нашего последнего исходящего прошло больше 7 дней).',
       '',
@@ -645,7 +700,10 @@
     SILENCE_DAYS_LIMIT: CRM_SILENCE_DAYS_LIMIT,
     SILENCE_PENALTY: CRM_SILENCE_PENALTY,
     SILENCE_REASON: CRM_SILENCE_REASON,
+    SILENCE_REASON_BOT: CRM_SILENCE_REASON_BOT,
     getLastMessage: crmGetLastMessage,
+    getLastLiveMessage: crmGetLastLiveMessage,
+    getLiveSilence: crmGetLiveSilence,
     isBotMessage: crmIsBotMessage,
     isWelcomeBotDialogue: crmIsWelcomeBotDialogue,
     normalizeDaysAgo: crmNormalizeDaysAgo,

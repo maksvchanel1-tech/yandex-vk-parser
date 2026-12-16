@@ -438,41 +438,34 @@
     });
   }
 
-  // Идём сверху вниз: .ConvoHistory__dateStack → span.DateSeparator → section.ConvoStack → .ConvoMessageWithoutBubble.
+  // Идём в порядке DOM: каждому сообщению назначается ПОСЛЕДНИЙ (самый нижний) span.DateSeparator,
+  // стоящий выше него, — дата определяется точно, даже если в истории несколько разделителей дат.
   function collectMessages(container, peerName) {
     const flow = container || findHistoryContainer();
     if (!flow) return [];
     const messages = [];
     const seen = new Set();
 
-    const dateStacks = Array.from(flow.querySelectorAll(DATE_STACK_SELECTOR));
-    if (dateStacks.length === 0) {
-      Array.from(flow.querySelectorAll(MESSAGE_NODE_SELECTOR)).forEach((node) => {
-        pushParsedMessage(node, node.closest(MESSAGE_STACK_SELECTOR), null, peerName, messages, seen);
-      });
-      return messages;
-    }
+    const ordered = Array.from(flow.querySelectorAll(`${DATE_SEPARATOR_SELECTOR}, ${MESSAGE_NODE_SELECTOR}`));
+    if (ordered.length === 0) return messages;
 
-    dateStacks.forEach((dateStack) => {
-      const separator = dateStack.querySelector(DATE_SEPARATOR_SELECTOR)
-        || dateStack.querySelector('span.DateSeparator, [class*="DateSeparator"]');
-      const dateInfo = parseDateSeparator(separator);
+    let currentDateInfo = null;
 
-      const stacks = Array.from(dateStack.querySelectorAll(MESSAGE_STACK_SELECTOR));
-      if (stacks.length === 0) {
-        Array.from(dateStack.querySelectorAll(MESSAGE_NODE_SELECTOR)).forEach((node) => {
-          pushParsedMessage(node, node.closest(MESSAGE_STACK_SELECTOR), dateInfo, peerName, messages, seen);
-        });
+    ordered.forEach((element) => {
+      if (!element || !element.matches) return;
+
+      if (element.matches(DATE_SEPARATOR_SELECTOR)) {
+        const dateInfo = parseDateSeparator(element);
+        if (dateInfo) currentDateInfo = dateInfo;
         return;
       }
 
-      stacks.forEach((stack) => {
-        const nodes = Array.from(stack.querySelectorAll(MESSAGE_NODE_SELECTOR));
-        if (nodes.length === 0) return;
-        // .ConvoMessageWithoutBubble и вложенный в него [data-testid="vkme_message_text"] — берём только внешний.
-        const topLevelNodes = nodes.filter((node) => !nodes.some((other) => other !== node && other.contains(node)));
-        topLevelNodes.forEach((node) => pushParsedMessage(node, stack, dateInfo, peerName, messages, seen));
-      });
+      // .ConvoMessageWithoutBubble и вложенный в него [data-testid="vkme_message_text"] — берём только внешний узел.
+      const outerNode = element.parentElement ? element.parentElement.closest(MESSAGE_NODE_SELECTOR) : null;
+      if (outerNode && flow.contains(outerNode)) return;
+
+      const stack = element.closest ? element.closest(MESSAGE_STACK_SELECTOR) : null;
+      pushParsedMessage(element, stack, currentDateInfo, peerName, messages, seen);
     });
 
     return messages;
@@ -649,6 +642,11 @@
   const FOLDER_CHECKBOX_SELECTOR = 'button[role="menuitemcheckbox"]';
   const DIALOG_ACTION_BUTTON_SELECTOR = 'button[aria-label="Действия с чатом"].ConvoListItem__action';
   const ALL_DIALOGS_TAB_SELECTOR = '#filters__all_label';
+  const DIALOG_SEARCH_INPUT_SELECTORS = [
+    'input[placeholder*="Поиск" i]',
+    'input[aria-label*="Поиск" i]'
+  ];
+  const STAGE2_CLIENT_TIMEOUT_MS = 5000;
 
   // Элемент списка диалогов по peerId (разметка VK Messenger: .ConvoListItem[data-peer-id]).
   function findDialogListItem(peerId) {
@@ -735,9 +733,8 @@
       .find((element) => isVisible(element) && textOf(element).toLowerCase() === target) || null;
   }
 
-  // Открывает меню конкретного диалога в списке: клик по кнопке «Действия с чатом» или contextmenu.
-  async function openDialogListItemMenu(peerId) {
-    const listItem = await ensureDialogListItemVisible(peerId);
+  // Открывает меню переданного элемента списка: клик по кнопке «Действия с чатом» или contextmenu.
+  async function openMenuForListItem(listItem) {
     if (!listItem) return false;
     try {
       listItem.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
@@ -762,6 +759,13 @@
     }
     await pause(400);
     return true;
+  }
+
+  // Открывает меню конкретного диалога в списке (с прокруткой списка до него).
+  async function openDialogListItemMenu(peerId) {
+    const listItem = await ensureDialogListItemVisible(peerId);
+    if (!listItem) return false;
+    return openMenuForListItem(listItem);
   }
 
   // ЭТАП 1: во вкладке папки (например, «Фриланс») доступен только пункт «Убрать из папки».
@@ -810,6 +814,102 @@
     }
     await pause(1200);
     return true;
+  }
+
+  // Поле поиска мессенджера в левой колонке.
+  function findDialogSearchInput() {
+    for (const selector of DIALOG_SEARCH_INPUT_SELECTORS) {
+      try {
+        const input = Array.from(document.querySelectorAll(selector)).find(isVisible);
+        if (input) return input;
+      } catch (error) {
+        // некорректный селектор — пропускаем
+      }
+    }
+    return null;
+  }
+
+  // Ввод значения в поле поиска: нативный setter + событие input (VK слушает input/change).
+  function setDialogSearchValue(input, value) {
+    if (!input) return false;
+    try {
+      input.focus();
+      const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (descriptor && typeof descriptor.set === 'function') descriptor.set.call(input, value);
+      else input.value = value;
+    } catch (error) {
+      try {
+        input.value = value;
+      } catch (innerError) {
+        return false;
+      }
+    }
+    try {
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    } catch (error) {
+      return false;
+    }
+    return true;
+  }
+
+  // Очистка поля поиска (value = '' + input) или клик по кнопке очистки, затем пауза 400 мс.
+  async function clearDialogSearch() {
+    const input = findDialogSearchInput();
+    if (input) setDialogSearchValue(input, '');
+    const stillFilled = Boolean(input && String(input.value || '').length > 0);
+    if (stillFilled) {
+      const clearButton = Array.from(document.querySelectorAll('button[aria-label*="Очист" i], [role="button"][aria-label*="Очист" i], [class*="clear" i]'))
+        .find(isVisible) || null;
+      if (clearButton) {
+        try {
+          clearButton.click();
+        } catch (error) {
+          // пропускаем
+        }
+      }
+    }
+    await pause(400);
+  }
+
+  // Результат поиска: сначала точное совпадение по data-peer-id, затем первый .ConvoListItem с именем клиента.
+  function findDialogItemInSearchResults(peerId, name) {
+    const byPeerId = findDialogListItem(peerId);
+    if (byPeerId) return byPeerId;
+    const targetName = normalizeName(name);
+    if (!targetName) return null;
+    const items = Array.from(document.querySelectorAll('.ConvoListItem')).filter(isVisible);
+    const exact = items.find((item) => normalizeName(textOf(item)).includes(targetName));
+    if (exact) return exact;
+    const firstWord = targetName.split(' ').filter(Boolean)[0] || '';
+    if (firstWord.length < 3) return null;
+    return items.find((item) => normalizeName(textOf(item)).includes(firstWord)) || null;
+  }
+
+  // Строгий таймаут на операцию: { timedOut } / { value } / { error }, без зависаний.
+  function withCrmTimeout(promise, ms) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve({ timedOut: true, value: undefined, error: null });
+      }, ms);
+      Promise.resolve(promise)
+        .then((value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve({ timedOut: false, value, error: null });
+        })
+        .catch((error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve({ timedOut: false, value: undefined, error });
+        });
+    });
   }
 
   function findAddToFolderMenuItem() {
@@ -873,21 +973,110 @@
     return checked;
   }
 
+  // ЭТАП 2 (один клиент): диалог ищем сначала на экране, а если его нет — через строку поиска.
+  // Меню диалога → «Добавить в папку» → чекбокс папки отказавшихся (aria-checked === "true").
+  async function addPendingDialogToRejected(client, rejectedFolder) {
+    const peerId = String((client && client.peerId) || '').trim();
+    const name = String((client && client.name) || '').trim();
+    if (!peerId) return false;
+    let searchUsed = false;
+    try {
+      let listItem = findDialogListItem(peerId);
+      if (!listItem && name) {
+        const searchInput = findDialogSearchInput();
+        if (!searchInput) {
+          console.warn('[CRM Messenger] Поле поиска мессенджера не найдено для диалога:', name);
+          return false;
+        }
+        setDialogSearchValue(searchInput, name);
+        searchUsed = true;
+        await pause(900);
+        listItem = findDialogItemInSearchResults(peerId, name);
+      }
+      if (!listItem) {
+        console.warn('[CRM Messenger] Диалог не найден во вкладке «Все» ни в списке, ни через поиск:', name || peerId);
+        return false;
+      }
+      try {
+        listItem.scrollIntoView({ block: 'center' });
+      } catch (error) {
+        // пропускаем
+      }
+      const menuOpened = await openMenuForListItem(listItem);
+      if (!menuOpened) return false;
+
+      const addItem = findMenuItemByLabel('Добавить в папку') || findAddToFolderMenuItem();
+      if (!addItem) {
+        closeContextMenu();
+        console.warn('[CRM Messenger] Не найден пункт «Добавить в папку» для диалога:', name || peerId);
+        return false;
+      }
+      try {
+        addItem.click();
+      } catch (error) {
+        closeContextMenu();
+        return false;
+      }
+      await pause(500);
+
+      const checked = await ensureRejectedFolderChecked(rejectedFolder);
+      closeContextMenu();
+      await pause(300);
+      return checked;
+    } catch (error) {
+      console.warn('[CRM Messenger] Ошибка переноса диалога в папку отказавшихся:', name || peerId, error);
+      closeContextMenu();
+      return false;
+    } finally {
+      if (searchUsed) {
+        await clearDialogSearch();
+      }
+    }
+  }
+
   // Перенос всех диалогов, убранных из «Фриланса» на этапе 1, в папку отказавшихся.
+  // Во вкладке «Все» общий список не скроллим: каждый диалог ищем через строку поиска,
+  // на каждого клиента — строгий таймаут 5 секунд, чтобы очередь гарантированно доходила до конца.
   async function movePendingDialogsToRejected(pending, rejectedFolder) {
     const list = Array.isArray(pending) ? pending.filter((item) => item && item.peerId) : [];
-    if (list.length === 0) return { moved: 0, failed: 0 };
+    if (list.length === 0) return { moved: 0, failed: 0, timedOut: 0 };
     const switched = await switchToAllDialogsTab();
     if (!switched) {
       await setScanState({ message: 'Вкладка «Все» не найдена — перенос в папку отказавшихся не выполнен' });
-      return { moved: 0, failed: list.length };
+      return { moved: 0, failed: list.length, timedOut: 0 };
     }
 
     let moved = 0;
     let failed = 0;
-    for (const client of list) {
+    let timedOut = 0;
+    for (let index = 0; index < list.length; index += 1) {
+      const client = list[index];
       if (stopRequested) break;
-      const added = await addDialogToRejectedFolder(client.peerId, client.name, rejectedFolder);
+      await setScanState({
+        message: `Переношу в папку «${rejectedFolder}»: ${index + 1}/${list.length} — ${client.name || client.peerId}`
+      });
+
+      let added = false;
+      try {
+        const result = await withCrmTimeout(addPendingDialogToRejected(client, rejectedFolder), STAGE2_CLIENT_TIMEOUT_MS);
+        if (result.timedOut) {
+          timedOut += 1;
+          console.warn('[CRM Messenger] Таймаут 5 с при переносе диалога:', client.name || client.peerId);
+          closeContextMenu();
+          added = false;
+        } else if (result.error) {
+          console.warn('[CRM Messenger] Ошибка переноса диалога:', client.name || client.peerId, result.error);
+          closeContextMenu();
+          added = false;
+        } else {
+          added = result.value === true;
+        }
+      } catch (error) {
+        console.warn('[CRM Messenger] Исключение при переносе диалога:', client.name || client.peerId, error);
+        closeContextMenu();
+        added = false;
+      }
+
       if (added) {
         moved += 1;
         await upsertClient({
@@ -905,8 +1094,8 @@
       }
       await pause(400);
     }
-    console.log('[CRM Messenger] Этап 2 (добавить в папку отказавшихся):', { moved, failed, rejectedFolder });
-    return { moved, failed };
+    console.log('[CRM Messenger] Этап 2 (добавить в папку отказавшихся):', { moved, failed, timedOut, rejectedFolder });
+    return { moved, failed, timedOut };
   }
 
   function openContextMenu(element) {

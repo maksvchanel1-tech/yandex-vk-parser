@@ -117,7 +117,60 @@
     return true;
   }
 
-  // Точное переключение на вкладку папки (role="tab") через simulateRealClick + пауза 800 мс.
+  // Признак активного состояния вкладки/фильтра (устойчивые атрибуты, затем классы состояния).
+  function isFolderTabElementActive(element) {
+    if (!element || !element.isConnected) return false;
+    const nodes = [element];
+    const roleTab = element.closest ? element.closest('[role="tab"]') : null;
+    if (roleTab && roleTab !== element) nodes.push(roleTab);
+    if (element.parentElement) nodes.push(element.parentElement);
+    for (const node of nodes) {
+      if (node.getAttribute('aria-selected') === 'true') return true;
+      if (node.getAttribute('aria-current') === 'true' || node.getAttribute('aria-current') === 'page') return true;
+      if (node.getAttribute('aria-pressed') === 'true') return true;
+      const state = String(node.getAttribute('data-state') || '').toLowerCase();
+      if (state === 'active' || state === 'selected') return true;
+      const className = String(node.className || '');
+      if (/(?:^|[\s_-])(?:active|selected|current)(?:$|[\s_-])/i.test(className)) return true;
+    }
+    return false;
+  }
+
+  // Есть ли в разметке вкладка с явно помеченным активным состоянием.
+  function hasActiveFolderTabMarkup() {
+    const tabs = Array.from(document.querySelectorAll('[role="tab"]')).filter(isVisible);
+    return tabs.some((tab) => isFolderTabElementActive(tab));
+  }
+
+  // Ожидание фактического переключения на вкладку: проверяем активное состояние, а не только факт клика.
+  async function waitForFolderTabActive(element, folderName) {
+    const target = String(folderName || '').trim().toLowerCase();
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const candidates = [];
+      if (element && element.isConnected) candidates.push(element);
+      if (target) {
+        const tabByText = Array.from(document.querySelectorAll('[role="tab"]')).filter(isVisible)
+          .find((tab) => {
+            const label = (tab.getAttribute('aria-label') || '').trim().toLowerCase();
+            const text = textOf(tab).toLowerCase();
+            return label === target
+              || text === target
+              || (text.startsWith(target) && /^[\s\d()•]+$/.test(text.slice(target.length)));
+          });
+        if (tabByText) candidates.push(tabByText);
+        const byFolder = findFolderTab(folderName);
+        if (byFolder) candidates.push(byFolder);
+      }
+      if (candidates.some(isFolderTabElementActive)) return true;
+      // Если активная вкладка в разметке VK не помечается вовсе — не блокируем работу расширения.
+      if (attempt >= 3 && !hasActiveFolderTabMarkup()) return true;
+      await pause(200);
+    }
+    return false;
+  }
+
+  // Точное переключение на вкладку папки (role="tab") через simulateRealClick + пауза 800 мс
+  // с подтверждением, что вкладка реально стала активной (при необходимости — повторный клик).
   async function switchToFolderTab(folderName) {
     const target = String(folderName || '').trim();
     if (!target) return false;
@@ -135,17 +188,30 @@
       console.warn('[CRM Messenger] Вкладка папки (role="tab") не найдена:', folderName);
       return false;
     }
-    try {
-      simulateRealClick(tab);
-    } catch (error) {
+    const clickTab = () => {
       try {
-        tab.click();
-      } catch (innerError) {
-        return false;
+        simulateRealClick(tab);
+        return true;
+      } catch (error) {
+        try {
+          tab.click();
+          return true;
+        } catch (innerError) {
+          return false;
+        }
       }
-    }
+    };
+    if (!clickTab()) return false;
     await pause(800);
-    return true;
+    if (await waitForFolderTabActive(tab, target)) return true;
+    // Повторная попытка клика, если вкладка ещё не стала активной.
+    tab = tab.isConnected ? tab : (findFolderTab(target) || tab);
+    if (tab && tab.isConnected && clickTab()) {
+      await pause(800);
+      if (await waitForFolderTabActive(tab, target)) return true;
+    }
+    console.warn('[CRM Messenger] Не удалось подтвердить активность вкладки папки:', folderName);
+    return false;
   }
 
   function findDialogsRoot() {
@@ -1218,6 +1284,7 @@
   }
 
   // Переключение на вкладку «Все» — только там появляется пункт «Добавить в папку».
+  // Подтверждаем, что вкладка реально активна; при необходимости — повторный клик.
   async function switchToAllDialogsTab() {
     let allTab = null;
     try {
@@ -1233,13 +1300,24 @@
       console.warn('[CRM Messenger] Вкладка «Все» не найдена');
       return false;
     }
-    try {
-      simulateRealClick(allTab);
-    } catch (error) {
-      return false;
-    }
+    const clickAll = () => {
+      try {
+        simulateRealClick(allTab);
+        return true;
+      } catch (error) {
+        return false;
+      }
+    };
+    if (!clickAll()) return false;
     await pause(1000);
-    return true;
+    if (await waitForFolderTabActive(allTab, 'Все')) return true;
+    // Повторный клик, если вкладка ещё не стала активной.
+    if (allTab.isConnected && clickAll()) {
+      await pause(1000);
+      if (await waitForFolderTabActive(allTab, 'Все')) return true;
+    }
+    console.warn('[CRM Messenger] Не удалось подтвердить активность вкладки «Все»');
+    return false;
   }
 
   // Поле поиска мессенджера в левой колонке.
@@ -1654,9 +1732,10 @@
     return { added, timedOut };
   }
 
-  // Этап Г: переносит очередь клиентов в папку отказавшихся во вкладке «Все».
-  // Для каждого клиента: поиск по peerId прокруткой (шаг 600 px, пауза 200 мс) → открытие диалога →
-  // повторная сверка имени в шапке → «Добавить в папку» → чекбокс папки → подтверждение aria-checked="true".
+  // Этап 2/2: переносит подтверждённую очередь клиентов в папку отказавшихся во вкладке «Все».
+  // Вкладка «Все» подтверждается через switchToAllDialogsTab; для каждого клиента: поиск по peerId
+  // прокруткой (шаг 600 px, пауза 200 мс) → открытие диалога → повторная сверка имени в шапке →
+  // «Добавить в папку» → чекбокс папки → подтверждение aria-checked="true".
   // folderMoved = true пишется только после подтверждения VK. Поиск ВКонтакте не используется.
   async function movePendingDialogsToRejected(pending, rejectedFolder) {
     const list = Array.isArray(pending)
@@ -1666,7 +1745,7 @@
     if (list.length === 0) return { moved: 0, failed: 0, unidentified: 0, timedOut: 0, remaining: 0 };
     const switched = await switchToAllDialogsTab();
     if (!switched) {
-      await setScanState({ message: 'Вкладка «Все» не найдена — перенос в папку отказавшихся не выполнен' });
+      await setScanState({ message: 'Этап 2/2: не удалось подтвердить вкладку «Все» — перенос в папку отказавшихся остановлен' });
       pendingMoveToRejected = list.slice();
       return { moved: 0, failed: list.length, unidentified: 0, timedOut: 0, remaining: list.length };
     }
@@ -1695,7 +1774,7 @@
       await setScanState({
         currentPeerId: String(client.peerId || targetPeerId),
         currentName: client.name || `Диалог ${targetPeerId}`,
-        message: `Ищу во вкладке «Все»: ${client.name || targetPeerId}`
+        message: `Этап 2/2: Ищу во вкладке «Все»: ${client.name || targetPeerId}`
       });
 
       let listItem = findDialogListItem(targetPeerId) || findExactPeerDialogElement(targetPeerId);
@@ -1726,7 +1805,7 @@
       await setScanState({
         currentPeerId: String(client.peerId || targetPeerId),
         currentName: client.name || verification.headerName,
-        message: `Добавляю в папку «${folderName}»: ${client.name || verification.headerName}`
+        message: `Этап 2/2: Добавляю в «${folderName}»: ${client.name || verification.headerName}`
       });
 
       let added = false;
@@ -1771,7 +1850,7 @@
     }
 
     pendingMoveToRejected = failedClients.slice();
-    console.log('[CRM Messenger] Этап Г (добавить в папку отказавшихся):', { moved, failed, unidentified, timedOut, folderName });
+    console.log('[CRM Messenger] Этап 2/2 (добавить в папку отказавшихся):', { moved, failed, unidentified, timedOut, folderName });
     return { moved, failed, unidentified, timedOut, remaining: failedClients.length };
   }
 
@@ -2038,10 +2117,11 @@
     const alreadyMoved = Boolean(existing && existing.folderMoved === true) || record.folderMoved === true;
     if (context.autoMove && record.status === 'rejected' && Number(record.confidence) >= AUTO_MOVE_MIN_CONFIDENCE && !alreadyMoved) {
       const pendingEntry = { peerId: item.peerId, name: peerName || item.name };
-      if (!pendingMoveToRejected.some((entry) => entry.peerId === pendingEntry.peerId)) {
+      const removedFromSource = await removeDialogFromCurrentFolder(pendingEntry.peerId, pendingEntry.name);
+      // Во второй этап попадает только клиент, подтверждённо убранный из текущей папки.
+      if (removedFromSource && !pendingMoveToRejected.some((entry) => entry.peerId === pendingEntry.peerId)) {
         pendingMoveToRejected.push(pendingEntry);
       }
-      const removedFromSource = await removeDialogFromCurrentFolder(pendingEntry.peerId, pendingEntry.name);
       await upsertClient({
         peerId: item.peerId,
         folderMoved: false,
@@ -2053,6 +2133,213 @@
 
     return { skipped: false, client: record };
   }
+  // Все видимые peerId диалогов из левого списка (data-peer-id + резервные атрибуты через collectDialogItems).
+  function collectVisibleDialogPeerIds() {
+    const ids = new Set();
+    getVisiblePeerListItems().forEach((node) => {
+      const id = String((node && node.getAttribute && node.getAttribute('data-peer-id')) || '').trim();
+      if (id) ids.add(id);
+    });
+    collectDialogItems().forEach((item) => {
+      const id = String((item && item.peerId) || '').trim();
+      if (id) ids.add(id);
+    });
+    return ids;
+  }
+
+  // Полное сканирование списка диалогов активной папки с прокруткой (для очистки CRM от несуществующих диалогов).
+  // Вкладка «Все» здесь не используется — сканируется только фактическое содержимое открытой папки.
+  // Учитывает виртуализацию: проход сверху вниз до подтверждённого конца списка + контрольный проход,
+  // в котором новых peerId не появилось. ok === true только при полностью подтверждённом сканировании:
+  // при любой неопределённости возвращается ok: false, и очистка CRM не выполняется.
+  async function scanAllDialogPeerIdsForCleanup() {
+    const peerIds = new Set();
+    const collect = () => {
+      collectVisibleDialogPeerIds().forEach((id) => peerIds.add(id));
+    };
+    const root = findDialogsRoot();
+    if (!root) return { ok: false, peerIds, reason: 'dialogs-root-not-found' };
+
+    const maxPasses = 3;
+    const maxTotalScrolls = 400;
+    const step = 600;
+    const pauseMs = 200;
+
+    let container = findDialogScrollContainer();
+    if (!container) {
+      // Короткий список без прокрутки: убеждаемся, что он отрисован и стабилен.
+      collect();
+      await pause(500);
+      const beforeSize = peerIds.size;
+      collect();
+      if (peerIds.size === 0) return { ok: false, peerIds, reason: 'dialog-list-empty' };
+      if (peerIds.size !== beforeSize) return { ok: false, peerIds, reason: 'dialog-list-unstable' };
+      return { ok: true, peerIds, reason: '' };
+    }
+
+    let totalScrolls = 0;
+    let confirmed = false;
+    for (let pass = 0; pass < maxPasses; pass += 1) {
+      if (stopRequested) return { ok: false, peerIds, reason: 'stop-requested' };
+      container = container && container.isConnected ? container : findDialogScrollContainer();
+      if (!container) return { ok: false, peerIds, reason: 'scroll-container-lost' };
+      const sizeBeforePass = peerIds.size;
+      try {
+        container.scrollTop = 0;
+        container.dispatchEvent(new Event('scroll', { bubbles: true }));
+      } catch (error) {
+        return { ok: false, peerIds, reason: 'scroll-reset-failed' };
+      }
+      await pause(400);
+      collect();
+
+      let stagnant = 0;
+      let reachedBottom = false;
+      while (totalScrolls < maxTotalScrolls) {
+        if (stopRequested) return { ok: false, peerIds, reason: 'stop-requested' };
+        container = container && container.isConnected ? container : findDialogScrollContainer();
+        if (!container) return { ok: false, peerIds, reason: 'scroll-container-lost' };
+        const scrolled = scrollDialogContainerBy(container, step);
+        totalScrolls += 1;
+        await pause(pauseMs);
+        collect();
+        if (!scrolled) {
+          stagnant += 1;
+          if (stagnant >= 2) {
+            reachedBottom = true;
+            break;
+          }
+        } else {
+          stagnant = 0;
+        }
+      }
+      // Конец списка не подтверждён (исчерпан лимит прокруток) — сканирование неполное.
+      if (!reachedBottom) return { ok: false, peerIds, reason: 'scroll-limit-reached' };
+      if (peerIds.size === 0) {
+        // Список мог ещё не отрисоваться — одна повторная проверка после паузы, иначе отказ от очистки.
+        await pause(800);
+        collect();
+        if (peerIds.size === 0) return { ok: false, peerIds, reason: 'dialog-list-empty' };
+      }
+      // Контрольный проход: список заново пройден сверху вниз, новых peerId нет — результат стабилен.
+      if (pass > 0 && peerIds.size === sizeBeforePass) {
+        confirmed = true;
+        break;
+      }
+    }
+    if (!confirmed) return { ok: false, peerIds, reason: 'scan-not-stable' };
+    return { ok: true, peerIds, reason: '' };
+  }
+
+  // Автоматическая очистка CRM от записей клиентов, чьи диалоги отсутствуют в папке sourceFolder
+  // (по умолчанию «Фриланс»). Вкладка «Все» для этой проверки НЕ используется: сканируется
+  // исключительно фактическое содержимое папки sourceFolder.
+  // Запускается при старте сканирования («Анализировать клиентов»).
+  // Удаляет только записи с peerId, которого не оказалось после ПОЛНОГО подтверждённого сканирования
+  // списка этой папки. Записи без peerId не удаляются, а помечаются для ручной проверки.
+  async function cleanupMissingDialogsInCrm(sourceFolder) {
+    const folderName = String(sourceFolder || '').trim() || DEFAULT_SOURCE_FOLDER;
+    const summary = {
+      ok: false,
+      reason: '',
+      folder: folderName,
+      found: 0,
+      removed: 0,
+      needsReview: 0
+    };
+    await setScanState({ message: 'Проверяю существующие диалоги VK...' });
+
+    // Этап 1: переключаемся именно на папку sourceFolder (по умолчанию «Фриланс») и подтверждаем
+    // фактическую активность вкладки; вкладка «Все» не используется.
+    const switched = await switchToFolderTab(folderName);
+    if (!switched) {
+      summary.reason = 'source-folder-not-active';
+      console.warn('[CRM Messenger] Очистка CRM пропущена: папка «' + folderName + '» не открыта или активность не подтверждена');
+      return summary;
+    }
+    const scan = await scanAllDialogPeerIdsForCleanup();
+    if (!scan.ok) {
+      summary.reason = scan.reason || 'scan-incomplete';
+      console.warn('[CRM Messenger] Очистка CRM пропущена: сканирование папки «' + folderName + '» не завершено:', scan.reason);
+      return summary;
+    }
+    summary.ok = true;
+    summary.found = scan.peerIds.size;
+
+    // Этап 2: сверка полученных peerId с клиентами в chrome.storage.local.
+    await setScanState({ message: 'Сверяю диалоги с CRM...' });
+    const clients = await getClients();
+    const removedIds = new Set();
+    const keptClients = [];
+    let removed = 0;
+    let needsReview = 0;
+
+    clients.forEach((client) => {
+      if (!client || typeof client !== 'object') {
+        keptClients.push(client);
+        return;
+      }
+      const peerId = String(client.peerId || '').trim();
+      if (!peerId) {
+        // Без peerId не удаляем запись по несовпадению имени — помечаем для ручной проверки.
+        needsReview += 1;
+        keptClients.push({
+          ...client,
+          needsManualCheck: true,
+          needsManualCheckReason: 'peer-id-missing',
+          needsManualCheckAt: Date.now()
+        });
+        return;
+      }
+      if (scan.peerIds.has(peerId)) {
+        keptClients.push(client);
+        return;
+      }
+      // В просканированной папке диалог подтверждённо отсутствует — запись подлежит удалению.
+      removedIds.add(peerId);
+      removed += 1;
+    });
+
+    if (removed > 0) {
+      // Этап 3: очистка связанных данных только для удалённых peerId (других клиентов не затрагиваем).
+      pendingMoveToRejected = (Array.isArray(pendingMoveToRejected) ? pendingMoveToRejected : [])
+        .filter((entry) => {
+          if (!entry) return false;
+          const ids = [
+            String(entry.peerId || '').trim(),
+            String(entry.dialogPeerId || '').trim()
+          ].filter(Boolean);
+          return !ids.some((id) => removedIds.has(id));
+        });
+      await saveClients(keptClients);
+      try {
+        const state = await getStorage({ [SCAN_STATE_KEY]: {} });
+        const current = state[SCAN_STATE_KEY] && typeof state[SCAN_STATE_KEY] === 'object' ? state[SCAN_STATE_KEY] : {};
+        const currentPeerId = String(current.currentPeerId || '').trim();
+        if (currentPeerId && removedIds.has(currentPeerId)) {
+          await setScanState({ currentPeerId: null, currentName: null });
+        }
+      } catch (error) {
+        // состояние сканирования не критично для очистки
+      }
+      console.log('[CRM Messenger] Очистка CRM: удалены записи без диалога VK:', Array.from(removedIds));
+    } else if (needsReview > 0) {
+      // Даже без удалений сохраняем пометки ручной проверки для записей без peerId.
+      await saveClients(keptClients);
+    }
+
+    summary.removed = removed;
+    summary.needsReview = needsReview;
+    await setScanState({
+      cleanupFound: summary.found,
+      cleanupRemoved: summary.removed,
+      cleanupNeedsReview: summary.needsReview,
+      message: `Очистка завершена: найдено ${summary.found}, удалено ${summary.removed}, требуют проверки ${summary.needsReview}`
+    });
+    console.log('[CRM Messenger] Очистка CRM завершена:', summary);
+    return summary;
+  }
+
   async function startScan(options) {
     if (scanning) return { started: false, reason: 'already-running' };
     scanning = true;
@@ -2079,12 +2366,43 @@
     });
 
     try {
+      // Проверка актуальности CRM перед анализом: очистка выполняется исключительно по фактическому
+      // содержимому папки sourceFolder (по умолчанию «Фриланс»), без использования вкладки «Все».
+      // Записи удаляются только после полного подтверждённого сканирования списка этой папки.
+      let dialogCleanup = null;
+      try {
+        dialogCleanup = await cleanupMissingDialogsInCrm(sourceFolder);
+      } catch (cleanupError) {
+        console.warn('[CRM Messenger] Ошибка очистки CRM от несуществующих диалогов:', cleanupError);
+        dialogCleanup = { ok: false, reason: 'cleanup-error', found: 0, removed: 0, needsReview: 0 };
+      }
+      if (!dialogCleanup.ok) {
+        console.warn('[CRM Messenger] Очистка CRM не выполнена, записи не удалялись:', dialogCleanup.reason);
+        await setScanState({
+          message: `Проверка диалогов VK пропущена (${dialogCleanup.reason || 'scan-incomplete'}) — CRM не изменялась`
+        });
+      }
+      await pause(300);
+
       const folderOpened = await openFolder(sourceFolder);
       await setScanState({
         message: folderOpened
           ? `Папка «${sourceFolder}» открыта`
           : `Папка «${sourceFolder}» не найдена — работаю по текущему списку диалогов`
       });
+
+      // После очистки список папки мог остаться прокрученным вниз — возвращаем его к началу,
+      // чтобы ИИ-анализ начался с первых диалогов папки.
+      const initialScrollContainer = findDialogScrollContainer();
+      if (initialScrollContainer) {
+        try {
+          initialScrollContainer.scrollTop = 0;
+          initialScrollContainer.dispatchEvent(new Event('scroll', { bubbles: true }));
+        } catch (error) {
+          // пропускаем
+        }
+      }
+      await pause(400);
 
       const processedIds = new Set();
       let processed = 0;
@@ -2161,7 +2479,7 @@
         message: stopRequested ? 'Остановлено пользователем' : `Готово: обработано ${processed} диалогов`,
         finishedAt: Date.now()
       });
-      return { started: true, processed, analyzed, skipped };
+      return { started: true, processed, analyzed, skipped, cleanup: dialogCleanup };
     } catch (error) {
       console.error('[CRM Messenger] Ошибка обхода диалогов:', error);
       await setScanState({
@@ -2401,7 +2719,17 @@
       const key = peerId || `name:${normalizeName(name)}`;
       if (seenKeys.has(key)) return;
       seenKeys.add(key);
-      queue.push({ peerId, name, dialogPeerId: peerId, stageOneDone: false, identified: false, moved: false });
+      // Подтверждение предыдущего запуска: диалог уже убран из «Фриланс» и ждёт добавления в папку отказавшихся.
+      const previouslyRemoved = String(client.folderMoveReason || '').trim() === 'removed-from-source-awaiting-rejected';
+      queue.push({
+        peerId,
+        name,
+        dialogPeerId: peerId,
+        stageOneDone: previouslyRemoved,
+        previouslyRemoved,
+        identified: previouslyRemoved,
+        moved: false
+      });
     });
     const nameCounts = new Map();
     queue.forEach((entry) => {
@@ -2417,10 +2745,12 @@
     return queue;
   }
 
-  // Массовый перенос всех отказавшихся клиентов (кнопка «Перенести отказавшихся»):
-  // Этап Б/В: вкладка «Фриланс» → прокрутка (шаг 600 px, пауза 200 мс) → открытие диалога →
-  //   сверка peerId и имени в шапке → только после подтверждения «Убрать из папки» с проверкой исчезновения;
-  // Этап Г: вкладка «Все» → поиск по peerId, повторная сверка имени → «Добавить в папку» → folderMoved = true.
+  // Массовый перенос всех отказавшихся клиентов (кнопка «Перенести отказавшихся»).
+  // Строго два последовательных этапа:
+  //   Этап 1/2: вкладка «Фриланс» (с подтверждением активности) → прокрутка (шаг 600 px, пауза 200 мс) →
+  //     открытие диалога → сверка peerId и имени в шапке → «Убрать из папки» → проверка исчезновения → прогресс;
+  //   Этап 2/2: вкладка «Все» — только после завершения этапа 1/2 (или подтверждения, что клиент уже убран
+  //     из «Фриланс» при предыдущем запуске) → поиск по peerId → повторная сверка имени → «Добавить в папку» → folderMoved = true.
   // Поисковая строка ВКонтакте не используется.
   async function moveRejectedClientsBulk(message) {
     if (scanning || transferInProgress) {
@@ -2440,15 +2770,18 @@
 
       scanning = true;
       stopRequested = false;
+      const firstPendingEntry = queue.find((entry) => !entry.stageOneDone && !entry.ambiguousName) || null;
       await setScanState({
         active: true,
         total: queue.length,
-        processed: 0,
+        processed: queue.filter((entry) => entry.stageOneDone).length,
         analyzed: 0,
         skipped: 0,
-        currentPeerId: null,
-        currentName: null,
-        message: `Перенос отказавшихся в «${rejectedFolder}»: всего ${queue.length}, перенесено 0, не идентифицировано 0, осталось ${queue.length}`,
+        currentPeerId: firstPendingEntry ? (firstPendingEntry.peerId || null) : null,
+        currentName: firstPendingEntry ? (firstPendingEntry.name || null) : null,
+        message: firstPendingEntry
+          ? `Этап 1/2: Ищу во вкладке «${sourceFolder}»: ${firstPendingEntry.name || firstPendingEntry.peerId}`
+          : `Этап 1/2: клиенты очереди ранее убраны из «${sourceFolder}» — перехожу к этапу 2/2`,
         sourceFolder,
         rejectedFolder,
         error: null,
@@ -2456,24 +2789,27 @@
         finishedAt: null
       });
 
-      // Этап Б: вкладка «Фриланс» + прокрутка левого списка сверху вниз шагами 600 px (пауза 200 мс).
-      // Нельзя переносить диалог только по позиции в списке — перед действием диалог открывается
-      // и сверяется фактическое имя собеседника в шапке.
+      // Этап 1/2: переключаемся именно на вкладку «Фриланс» и ждём подтверждения её активности.
+      // Пока вкладка не подтверждена, поиск и действия со списком не начинаем (во «Все» не переходим).
       let removedFromSource = 0;
       const switchedToSource = await switchToFolderTab(sourceFolder);
       if (!switchedToSource) {
-        console.warn('[CRM Messenger] Вкладка исходной папки не найдена:', sourceFolder);
+        console.warn('[CRM Messenger] Не удалось подтвердить активность вкладки исходной папки:', sourceFolder);
         await setScanState({
           active: false,
           currentPeerId: null,
           currentName: null,
-          message: `Вкладка «${sourceFolder}» не найдена — перенос остановлен, ничего не изменено`,
-          error: 'source-folder-tab-not-found',
+          message: `Этап 1/2 остановлен: вкладка «${sourceFolder}» не активна — во вкладку «Все» не перехожу, ничего не изменено`,
+          error: 'source-folder-tab-not-active',
           finishedAt: Date.now()
         });
-        return { ok: false, reason: 'source-folder-tab-not-found', total: queue.length, moved: 0, failed: queue.length, unidentified: 0, removedFromSource: 0, remaining: queue.length };
+        return { ok: false, reason: 'source-folder-tab-not-active', total: queue.length, moved: 0, failed: queue.length, unidentified: 0, removedFromSource: 0, remaining: queue.length };
       }
       await pause(400);
+
+      // Прокрутка левого списка сверху вниз шагами 600 px (пауза 200 мс).
+      // Нельзя переносить диалог только по позиции в списке — перед действием диалог открывается
+      // и сверяется фактическое имя собеседника в шапке.
 
       let scrollContainer = findDialogScrollContainer();
       if (scrollContainer) {
@@ -2513,7 +2849,7 @@
             processed: queue.filter((entry) => entry.stageOneDone).length,
             currentPeerId: candidate.peerId || itemPeerId,
             currentName: candidate.name,
-            message: `Проверяю диалог в «${sourceFolder}»: ${candidate.name || itemPeerId}`
+            message: `Этап 1/2: Ищу во вкладке «${sourceFolder}»: ${candidate.name || itemPeerId}`
           });
           // Актуальный элемент после прокрутки: старые DOM-элементы могли перерисоваться.
           const freshItem = findExactPeerDialogElement(itemPeerId) || (rawItem.isConnected ? rawItem : null);
@@ -2529,7 +2865,13 @@
           candidate.dialogPeerId = dialogPeerId;
           candidate.identified = true;
 
-          // Этап В: удаление из папки «Фриланс» только после успешной идентификации.
+          // Этап 1/2 (шаг 8): удаление из папки «Фриланс» только после успешной идентификации.
+          await setScanState({
+            processed: queue.filter((entry) => entry.stageOneDone).length,
+            currentPeerId: candidate.peerId || dialogPeerId,
+            currentName: candidate.name,
+            message: `Этап 1/2: Удаляю из папки «${sourceFolder}»: ${candidate.name || dialogPeerId}`
+          });
           let status = 'failed';
           try {
             const outcome = await withCrmTimeout(
@@ -2550,7 +2892,7 @@
             removedFromSource += 1;
             candidate.stageOneDone = true;
             listChanged = true;
-            // Сохраняем прогресс после каждого подтверждённого удаления из папки.
+            // Сохраняем промежуточный прогресс после каждого подтверждённого удаления из папки.
             if (candidate.peerId) {
               await upsertClient({
                 peerId: candidate.peerId,
@@ -2559,7 +2901,13 @@
                 folderMoveReason: 'removed-from-source-awaiting-rejected'
               });
             }
-            console.log('[CRM Messenger] Этап В: убран из папки:', candidate.name || dialogPeerId);
+            console.log('[CRM Messenger] Этап 1/2: убран из папки:', candidate.name || dialogPeerId);
+            await setScanState({
+              processed: queue.filter((entry) => entry.stageOneDone).length,
+              currentPeerId: candidate.peerId || dialogPeerId,
+              currentName: candidate.name,
+              message: `Этап 1/2: убран из папки «${sourceFolder}»: ${candidate.name || dialogPeerId}`
+            });
           } else {
             console.warn('[CRM Messenger] VK не подтвердил удаление из папки:', candidate.name || dialogPeerId, status);
           }
@@ -2585,24 +2933,46 @@
         }
       }
 
-      // Этап Г: вкладка «Все» — поиск по peerId, повторная сверка имени в шапке,
-      // добавление в папку отказавшихся с подтверждением aria-checked="true".
+      // Этап 2/2: переходим во вкладку «Все» только для клиентов, подтверждённых на этапе 1/2:
+      // убранных из «Фриланс» в этом запуске либо подтверждённо убранных при предыдущем запуске.
+      // Клиенты, не прошедшие этап 1/2, во вкладке «Все» не ищутся (обычный поиск не запускается).
       const stageTwoQueue = queue
-        .filter((entry) => Boolean(entry.dialogPeerId || entry.peerId))
+        .filter((entry) => entry.stageOneDone && Boolean(entry.dialogPeerId || entry.peerId))
         .map((entry) => ({
           peerId: entry.peerId,
           dialogPeerId: entry.dialogPeerId || entry.peerId,
           name: entry.name
         }));
-      const summary = await movePendingDialogsToRejected(stageTwoQueue, rejectedFolder);
-      // Успешно перенесённые — только те, кто не остался в очереди после этапа Г.
-      const failedIds = new Set((Array.isArray(pendingMoveToRejected) ? pendingMoveToRejected : [])
-        .map((item) => String((item && (item.dialogPeerId || item.peerId)) || '').trim())
-        .filter(Boolean));
+      const stageOnePending = queue.filter((entry) => !entry.stageOneDone).length;
+      let summary = { moved: 0, failed: 0, unidentified: 0, timedOut: 0, remaining: 0 };
+      if (stageTwoQueue.length > 0) {
+        await setScanState({
+          message: `Этап 1/2 завершён (убрано из «${sourceFolder}»: ${removedFromSource}, не подтверждено: ${stageOnePending}). Этап 2/2: перехожу во вкладку «Все»`
+        });
+        // movePendingDialogsToRejected сам проверяет активность вкладки «Все» перед поиском.
+        summary = await movePendingDialogsToRejected(stageTwoQueue, rejectedFolder);
+      } else {
+        await setScanState({
+          message: `Этап 1/2 не дал подтверждённых удалений из «${sourceFolder}» — во вкладку «Все» не перехожу`
+        });
+      }
+      // Успешно перенесённые — только клиенты этапа 2/2, не оставшиеся в очереди после подтверждения VK.
+      const failedIds = new Set();
+      if (stageTwoQueue.length > 0) {
+        (Array.isArray(pendingMoveToRejected) ? pendingMoveToRejected : []).forEach((item) => {
+          const id = String((item && (item.dialogPeerId || item.peerId)) || '').trim();
+          if (id) failedIds.add(id);
+        });
+      }
       queue.forEach((entry) => {
+        if (!entry.stageOneDone) return;
         const id = String(entry.dialogPeerId || entry.peerId || '').trim();
         if (id && !failedIds.has(id)) entry.moved = true;
       });
+      // Не подтверждённые на этапе 1/2 или не перенесённые на этапе 2/2 остаются в очереди для продолжения.
+      pendingMoveToRejected = queue
+        .filter((entry) => !entry.moved)
+        .map((entry) => ({ peerId: entry.peerId, dialogPeerId: entry.dialogPeerId || entry.peerId, name: entry.name }));
 
       const moved = summary.moved || 0;
       const remaining = Math.max(0, queue.length - moved);

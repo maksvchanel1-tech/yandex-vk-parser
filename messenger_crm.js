@@ -691,7 +691,7 @@
     'input[placeholder*="Поиск" i]',
     'input[aria-label*="Поиск" i]'
   ];
-  const STAGE2_CLIENT_TIMEOUT_MS = 15000;
+  const STAGE2_CLIENT_TIMEOUT_MS = 60000;
 
   // Элемент списка диалогов по peerId (разметка VK Messenger: .ConvoListItem[data-peer-id]).
   function findDialogListItem(peerId) {
@@ -720,7 +720,7 @@
     if (!id) return null;
     let listItem = findDialogListItem(id);
     if (!listItem) {
-      listItem = await findDialogByPeerIdScroll(id, { step: 600, pauseMs: 200, maxScrolls: 60 });
+      listItem = await findDialogByPeerIdScroll(id, { step: 250, pauseMs: 450, maxScrolls: 1000 });
     }
     if (!listItem) return null;
     try {
@@ -810,15 +810,15 @@
     return container.scrollTop !== before;
   }
 
-  // Поиск диалога по точному peerId прокруткой списка: шаг 600 px, пауза 200 мс,
+  // Поиск диалога по точному peerId прокруткой списка: шаг 250 px, пауза 450 мс,
   // защита от бесконечного цикла, при достижении низа — возврат наверх и повторная проверка.
   async function findDialogByPeerIdScroll(peerId, options) {
     const id = String(peerId || '').trim();
     if (!id) return null;
     const opts = options || {};
-    const step = Math.max(100, Number(opts.step) || 600);
-    const pauseMs = Math.max(50, Number(opts.pauseMs) || 200);
-    const maxScrolls = Math.max(1, Number(opts.maxScrolls) || 60);
+    const step = Math.max(100, Number(opts.step) || 250);
+    const pauseMs = Math.max(50, Number(opts.pauseMs) || 450);
+    const maxScrolls = Math.max(1, Number(opts.maxScrolls) || 1000);
 
     let item = findExactPeerDialogElement(id);
     if (item) return item;
@@ -901,7 +901,7 @@
       closeContextMenu();
       return 'remove-failed';
     }
-    await pause(350);
+    await pause(500);
     for (let attempt = 0; attempt < 4; attempt += 1) {
       if (!findExactPeerDialogElement(id)) {
         closeContextMenu();
@@ -1374,7 +1374,7 @@
 
   // Перенос всех диалогов, убранных из «Фриланса» на этапе 1, в папку отказавшихся.
   // Поиск ВКонтакте не используется: переключаемся на «Все», прокручиваем общий список
-  // диалогов (шаг 650 px, пауза 200 мс, максимум 30 прокруток) и ищем точный peerId.
+  // диалогов (шаг 250 px, пауза 450 мс, без лимита 30 прокруток — до конца списка) и ищем точный peerId.
   async function movePendingDialogsToRejected(pending, rejectedFolder) {
     const list = Array.isArray(pending) ? pending.filter((item) => item && item.peerId) : [];
     if (list.length === 0) return { moved: 0, failed: 0, timedOut: 0 };
@@ -1395,9 +1395,9 @@
     let moved = 0;
     let failed = 0;
     let timedOut = 0;
-    const step = 650;
-    const pauseMs = 200;
-    const maxScrolls = 30;
+    const step = 250;
+    const pauseMs = 450;
+    const maxScrolls = 1000; // без лимита в 30 прокруток; конец списка определяется по застою scrollTop
 
     let container = findDialogScrollContainer();
     if (container) {
@@ -1408,7 +1408,7 @@
         // пропускаем
       }
     }
-    await pause(pauseMs);
+    await pause(600);
     let stagnant = 0;
 
     for (let scrollIndex = 0; scrollIndex <= maxScrolls; scrollIndex += 1) {
@@ -1477,7 +1477,7 @@
       await pause(pauseMs);
       if (!scrolled) {
         stagnant += 1;
-        if (stagnant >= 2) break;
+        if (stagnant >= 5) break;
       } else {
         stagnant = 0;
       }
@@ -1983,7 +1983,7 @@
       await switchToFolderTab(sourceFolder);
 
       // Этап 2: ищем диалог прокруткой списка по точному peerId (без строки поиска ВК).
-      const foundElement = await findDialogByPeerIdScroll(peerId, { step: 600, pauseMs: 200, maxScrolls: 60 });
+      const foundElement = await findDialogByPeerIdScroll(peerId, { step: 250, pauseMs: 450, maxScrolls: 1000 });
       let listItem = findExactPeerDialogElement(peerId) || foundElement;
       if (listItem && listItem.isConnected) {
         try {
@@ -2101,7 +2101,7 @@
         finishedAt: null
       });
 
-      // Этап 1: исходная папка + прокрутка списка шагами 600 px (пауза 200 мс).
+      // Этап 1: исходная папка + прокрутка списка шагами 250 px (пауза 450 мс).
       // Убираем только принадлежность диалога к папке; диалог и запись CRM не удаляются.
       let removedFromSource = 0;
       const attemptedRemoval = new Set();
@@ -2120,11 +2120,11 @@
           // пропускаем
         }
       }
-      await pause(200);
+      await pause(500);
       let stagnantRemoval = 0;
-      const removalStep = 600;
-      const removalPauseMs = 200;
-      const maxRemovalScrolls = 60;
+      const removalStep = 250;
+      const removalPauseMs = 450;
+      const maxRemovalScrolls = 1000;
 
       for (let scrollIndex = 0; scrollIndex <= maxRemovalScrolls; scrollIndex += 1) {
         if (stopRequested || folderMenuUnavailable) break;
@@ -2170,13 +2170,13 @@
         await pause(removalPauseMs);
         if (!scrolled) {
           stagnantRemoval += 1;
-          if (stagnantRemoval >= 2) break;
+          if (stagnantRemoval >= 4) break;
         } else {
           stagnantRemoval = 0;
         }
       }
 
-      // Этап 2: вкладка «Все» + прокрутка общего списка (650 px, 200 мс, до 30 прокруток).
+      // Этап 2: вкладка «Все» + прокрутка общего списка (250 px, 450 мс, без лимита 30 прокруток).
       const summary = await movePendingDialogsToRejected(list, rejectedFolder);
       const result = {
         ok: true,

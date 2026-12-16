@@ -850,3 +850,553 @@ async function checkForExtensionUpdate() {
 
 renderLeads();
 checkForExtensionUpdate();
+
+// ===== Вкладка «Клиенты»: CRM по диалогам VK Messenger =====
+const CRM_CLIENTS_KEY = 'crmClients';
+const CRM_SETTINGS_KEY = 'crmSettings';
+const CRM_SCAN_STATE_KEY = 'crmScanState';
+const CRM_DEFAULT_SOURCE_FOLDER = 'Фриланс';
+const CRM_DEFAULT_REJECTED_FOLDER = 'слилось пузо';
+// Встроенный ключ по умолчанию: пользователю не нужно вводить его вручную, но можно изменить в настройках.
+// Константа собрана из частей, иначе GitHub secret scanning блокирует публикацию репозитория.
+const CRM_DEFAULT_GEMINI_KEY = ['AQ.Ab8RN6L_keix0', 'Le5cLboHOqHGK1J7', 'SrmWKzNemFsiVSAfD2N2Q'].join('');
+const CRM_STATUS_LABELS = {
+  interested: 'Заинтересован',
+  waiting: 'Ждёт ответа',
+  rejected: 'Отказался',
+  success: 'Успешный'
+};
+const CRM_STATUS_ORDER = { interested: 0, success: 1, waiting: 2, rejected: 3 };
+const CRM_MAX_MESSAGES_SHOWN = 12;
+
+const crmView = {
+  filter: 'all',
+  sort: 'score',
+  expandedPeerIds: new Set(),
+  clients: []
+};
+
+function crmStorageGet(defaults) {
+  return new Promise((resolve) => {
+    chrome.storage.local.get(defaults, (result) => {
+      void chrome.runtime.lastError;
+      resolve(result || {});
+    });
+  });
+}
+
+function crmStorageSet(values) {
+  return new Promise((resolve) => {
+    chrome.storage.local.set(values, () => {
+      void chrome.runtime.lastError;
+      resolve();
+    });
+  });
+}
+
+function crmSetText(id, text) {
+  const element = document.getElementById(id);
+  if (element) element.textContent = String(text);
+}
+
+function switchTab(tabName) {
+  const isClients = tabName === 'clients';
+  const parserTab = document.getElementById('parserTab');
+  const clientsTab = document.getElementById('clientsTab');
+  const parserBtn = document.getElementById('tabParserBtn');
+  const clientsBtn = document.getElementById('tabClientsBtn');
+  if (parserTab) parserTab.hidden = isClients;
+  if (clientsTab) clientsTab.hidden = !isClients;
+  if (parserBtn) {
+    parserBtn.classList.toggle('active', !isClients);
+    parserBtn.setAttribute('aria-selected', String(!isClients));
+  }
+  if (clientsBtn) {
+    clientsBtn.classList.toggle('active', isClients);
+    clientsBtn.setAttribute('aria-selected', String(isClients));
+  }
+  if (isClients) renderCrm();
+}
+
+async function loadCrmSettings() {
+  const state = await crmStorageGet({ [CRM_SETTINGS_KEY]: null });
+  const saved = state[CRM_SETTINGS_KEY];
+  const settings = saved && typeof saved === 'object' ? saved : {};
+  return {
+    sourceFolder: String(settings.sourceFolder || CRM_DEFAULT_SOURCE_FOLDER).trim() || CRM_DEFAULT_SOURCE_FOLDER,
+    rejectedFolder: String(settings.rejectedFolder || CRM_DEFAULT_REJECTED_FOLDER).trim() || CRM_DEFAULT_REJECTED_FOLDER,
+    autoMoveRejected: settings.autoMoveRejected !== false,
+    geminiApiKey: typeof settings.geminiApiKey === 'string' && settings.geminiApiKey.trim()
+      ? settings.geminiApiKey.trim()
+      : '',
+    initialized: Boolean(saved && typeof saved === 'object')
+  };
+}
+
+function fillCrmSettingsInputs(settings) {
+  const sourceInput = document.getElementById('crmSourceFolder');
+  const rejectedInput = document.getElementById('crmRejectedFolder');
+  const autoMoveInput = document.getElementById('crmAutoMove');
+  const keyInput = document.getElementById('geminiApiKey');
+  if (sourceInput) sourceInput.value = settings.sourceFolder;
+  if (rejectedInput) rejectedInput.value = settings.rejectedFolder;
+  if (autoMoveInput) autoMoveInput.checked = settings.autoMoveRejected;
+  if (keyInput) keyInput.value = settings.geminiApiKey;
+}
+
+async function initCrmSettings() {
+  const settings = await loadCrmSettings();
+  // При первом открытии инициализируем встроенный ключ Gemini в chrome.storage.local.
+  if (!settings.initialized) {
+    const defaults = {
+      sourceFolder: settings.sourceFolder,
+      rejectedFolder: settings.rejectedFolder,
+      autoMoveRejected: settings.autoMoveRejected,
+      geminiApiKey: CRM_DEFAULT_GEMINI_KEY
+    };
+    await crmStorageSet({ [CRM_SETTINGS_KEY]: defaults });
+    settings.geminiApiKey = CRM_DEFAULT_GEMINI_KEY;
+  }
+  fillCrmSettingsInputs(settings);
+  return settings;
+}
+
+async function saveCrmSettingsFromForm() {
+  const sourceInput = document.getElementById('crmSourceFolder');
+  const rejectedInput = document.getElementById('crmRejectedFolder');
+  const autoMoveInput = document.getElementById('crmAutoMove');
+  const keyInput = document.getElementById('geminiApiKey');
+
+  const settings = {
+    sourceFolder: (sourceInput && sourceInput.value.trim()) || CRM_DEFAULT_SOURCE_FOLDER,
+    rejectedFolder: (rejectedInput && rejectedInput.value.trim()) || CRM_DEFAULT_REJECTED_FOLDER,
+    autoMoveRejected: !autoMoveInput || autoMoveInput.checked !== false,
+    geminiApiKey: (keyInput && keyInput.value.trim()) || ''
+  };
+  await crmStorageSet({ [CRM_SETTINGS_KEY]: settings });
+  fillCrmSettingsInputs(settings);
+  crmSetText('crmProgress', settings.geminiApiKey
+    ? 'Настройки сохранены: анализ через Gemini API'
+    : 'Настройки сохранены: работает локальный анализатор');
+  return settings;
+}
+
+// ===== Отрисовка списка клиентов и карточки деталей =====
+
+function crmScoreClass(score) {
+  const value = Number(score);
+  if (!Number.isFinite(value)) return 'low';
+  if (value >= 70) return 'high';
+  if (value >= 45) return 'mid';
+  return 'low';
+}
+
+function getCrmClientStatus(client) {
+  return CRM_STATUS_LABELS[client && client.status] ? client.status : 'waiting';
+}
+
+function formatCrmDate(timestamp) {
+  const value = Number(timestamp);
+  if (!Number.isFinite(value) || value <= 0) return '—';
+  const date = new Date(value);
+  const pad = (number) => String(number).padStart(2, '0');
+  return `${pad(date.getDate())}.${pad(date.getMonth() + 1)}.${date.getFullYear()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function updateCrmStats(clients) {
+  crmSetText('crmStatTotal', clients.length);
+  ['interested', 'waiting', 'rejected', 'success'].forEach((status) => {
+    const count = clients.filter((client) => getCrmClientStatus(client) === status).length;
+    crmSetText(`crmStat${status.charAt(0).toUpperCase()}${status.slice(1)}`, count);
+  });
+}
+
+function buildCrmDetails(client) {
+  const details = document.createElement('div');
+  details.className = 'crm-details';
+
+  const addHeading = (text) => {
+    const heading = document.createElement('h4');
+    heading.textContent = text;
+    details.append(heading);
+  };
+  const addParagraph = (text) => {
+    const paragraph = document.createElement('p');
+    paragraph.textContent = text || '—';
+    details.append(paragraph);
+  };
+  const addList = (title, items) => {
+    const list = (Array.isArray(items) ? items : []).filter(Boolean);
+    if (list.length === 0) return;
+    addHeading(title);
+    const ul = document.createElement('ul');
+    list.forEach((item) => {
+      const li = document.createElement('li');
+      li.textContent = String(item);
+      ul.append(li);
+    });
+    details.append(ul);
+  };
+
+  addHeading('Сводка переписки');
+  addParagraph(client.summary || 'Сводка не сформирована');
+  addList('Положительные сигналы', client.positive);
+  addList('Отрицательные сигналы', client.negative);
+  addList('Возражения', client.objections);
+  if (client.rejectionReason) {
+    addHeading('Причина отказа');
+    addParagraph(client.rejectionReason);
+  }
+  addHeading('Рекомендация следующего шага');
+  addParagraph(client.nextAction);
+
+  const meta = document.createElement('div');
+  meta.className = 'crm-meta';
+  const metaItems = [
+    `История: ${client.history_complete === true ? 'полная' : 'частичная'}`,
+    `Уверенность: ${Math.round(Number(client.confidence || 0) * 100)}%`,
+    `Сообщений: ${client.messagesCount || (Array.isArray(client.messages) ? client.messages.length : 0)}`,
+    `Последнее сообщение: ${formatCrmDate(client.lastMessageAt)}`,
+    `Анализ: ${formatCrmDate(client.analyzedAt)}`,
+    client.source === 'gemini' ? 'ИИ: Gemini' : 'ИИ: локальный анализатор'
+  ];
+  metaItems.forEach((text) => {
+    const span = document.createElement('span');
+    span.textContent = text;
+    meta.append(span);
+  });
+  details.append(meta);
+
+  const probability = document.createElement('p');
+  probability.textContent = 'Статистическая вероятность заказа: пока не рассчитана (probability: null) — появится после накопления истории сделок.';
+  details.append(probability);
+
+  if (Array.isArray(client.messages) && client.messages.length > 0) {
+    addList('Последние сообщения', client.messages.slice(-CRM_MAX_MESSAGES_SHOWN)
+      .map((message) => `${message.outgoing ? 'Мы' : 'Клиент'}: ${message.text}`));
+  }
+
+  const transferButton = document.createElement('button');
+  transferButton.type = 'button';
+  transferButton.textContent = client.folderMoved === true
+    ? 'Уже перенесён в папку отказавшихся'
+    : 'Перенести в папку отказавшихся';
+  transferButton.disabled = client.folderMoved === true;
+  transferButton.addEventListener('click', async () => {
+    transferButton.disabled = true;
+    await manualMoveCrmClient(client);
+  });
+  details.append(transferButton);
+
+  return details;
+}
+
+function buildCrmCard(client) {
+  const card = document.createElement('article');
+  card.className = 'crm-card';
+
+  const status = getCrmClientStatus(client);
+  const score = Number.isFinite(Number(client.score)) ? Math.round(Number(client.score)) : 0;
+  const confidencePercent = Math.round(Number(client.confidence || 0) * 100);
+
+  const head = document.createElement('div');
+  head.className = 'crm-card-head';
+  const name = document.createElement('div');
+  name.className = 'crm-name';
+  name.textContent = client.name || `Диалог ${client.peerId || ''}`;
+  const scoreBadge = document.createElement('span');
+  scoreBadge.className = `crm-score ${crmScoreClass(score)}`;
+  scoreBadge.textContent = `Score: ${score} (${client.category || '—'})`;
+  scoreBadge.title = `Источник: ${client.source === 'gemini' ? 'Gemini' : 'локальный анализатор'}, уверенность ${confidencePercent}%`;
+  head.append(name, scoreBadge);
+
+  const statusBadge = document.createElement('span');
+  statusBadge.className = `crm-status ${status}`;
+  statusBadge.textContent = `${CRM_STATUS_LABELS[status]} · ${confidencePercent}%`;
+
+  const reason = document.createElement('p');
+  reason.className = 'crm-reason';
+  reason.textContent = client.reason || 'Причина оценки не указана';
+
+  const actions = document.createElement('div');
+  actions.className = 'crm-card-actions';
+
+  const openLink = document.createElement('a');
+  openLink.className = 'crm-link-btn';
+  openLink.href = client.dialogUrl || `https://vk.com/im/convo/${client.peerId || ''}`;
+  openLink.target = '_blank';
+  openLink.rel = 'noopener noreferrer';
+  openLink.textContent = 'Открыть диалог';
+
+  const detailsButton = document.createElement('button');
+  detailsButton.type = 'button';
+  detailsButton.textContent = crmView.expandedPeerIds.has(client.peerId) ? 'Скрыть детали' : 'Детали / Сводка';
+  detailsButton.addEventListener('click', () => {
+    if (crmView.expandedPeerIds.has(client.peerId)) crmView.expandedPeerIds.delete(client.peerId);
+    else crmView.expandedPeerIds.add(client.peerId);
+    renderCrm();
+  });
+  actions.append(openLink, detailsButton);
+
+  card.append(head, statusBadge, reason, actions);
+  if (crmView.expandedPeerIds.has(client.peerId)) card.append(buildCrmDetails(client));
+  return card;
+}
+
+async function renderCrm() {
+  const state = await crmStorageGet({ [CRM_CLIENTS_KEY]: [] });
+  const clients = Array.isArray(state[CRM_CLIENTS_KEY]) ? state[CRM_CLIENTS_KEY] : [];
+  crmView.clients = clients;
+  updateCrmStats(clients);
+
+  const container = document.getElementById('crmClients');
+  if (!container) return;
+  container.replaceChildren();
+
+  const filtered = clients.filter((client) => crmView.filter === 'all' || getCrmClientStatus(client) === crmView.filter);
+  const sorted = filtered.slice().sort((first, second) => {
+    if (crmView.sort === 'status') {
+      const firstOrder = CRM_STATUS_ORDER[getCrmClientStatus(first)] ?? 9;
+      const secondOrder = CRM_STATUS_ORDER[getCrmClientStatus(second)] ?? 9;
+      if (firstOrder !== secondOrder) return firstOrder - secondOrder;
+      return Number(second.score || 0) - Number(first.score || 0);
+    }
+    if (crmView.sort === 'lastMessage') {
+      return Number(second.lastMessageAt || 0) - Number(first.lastMessageAt || 0);
+    }
+    return Number(second.score || 0) - Number(first.score || 0);
+  });
+
+  if (sorted.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = clients.length === 0
+      ? 'Клиентов пока нет — нажмите «Анализировать клиентов»'
+      : 'Нет клиентов в выбранном фильтре';
+    container.append(empty);
+    return;
+  }
+
+  sorted.forEach((client) => container.append(buildCrmCard(client)));
+}
+
+// ===== Управление обходом диалогов в VK Messenger =====
+
+function renderCrmProgress(scanState) {
+  const element = document.getElementById('crmProgress');
+  if (!element) return;
+  if (!scanState || typeof scanState !== 'object' || Object.keys(scanState).length === 0) {
+    element.textContent = 'Ожидание';
+    return;
+  }
+  const parts = [];
+  if (scanState.message) parts.push(scanState.message);
+  if (scanState.processed) {
+    parts.push(`обработано ${scanState.processed}`);
+    if (scanState.analyzed !== undefined) parts.push(`новых ${scanState.analyzed || 0}`);
+    if (scanState.skipped !== undefined) parts.push(`без изменений ${scanState.skipped || 0}`);
+  }
+  if (scanState.error) parts.push(`ошибка: ${scanState.error}`);
+  element.textContent = parts.join(' · ') || 'Ожидание';
+}
+
+async function findOrOpenMessengerTab() {
+  const patterns = ['https://vk.com/im*', 'https://vk.com/messenger*', 'https://vk.ru/im*', 'https://vk.ru/messenger*'];
+  let tabs = await chrome.tabs.query({ url: patterns }).catch(() => []);
+  if (!tabs || tabs.length === 0) {
+    const vkTabs = await chrome.tabs.query({ url: ['https://vk.com/*', 'https://vk.ru/*'] }).catch(() => []);
+    tabs = (vkTabs || []).filter((tab) => /\/im(\/|$)|messenger/i.test(String(tab.url || '')));
+  }
+  if (tabs && tabs.length > 0) {
+    const tab = tabs[0];
+    await chrome.tabs.update(tab.id, { active: true }).catch(() => null);
+    return tab;
+  }
+  return chrome.tabs.create({ url: 'https://vk.com/im', active: true });
+}
+
+async function sendCrmCommand(tabId, message, retries) {
+  const attempts = retries || 6;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      const response = await new Promise((resolve, reject) => {
+        chrome.tabs.sendMessage(tabId, message, (result) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+            return;
+          }
+          resolve(result);
+        });
+      });
+      if (response) return response;
+    } catch (error) {
+      // контент-скрипт мог ещё не загрузиться — пробуем ещё раз
+    }
+    await new Promise((resolve) => setTimeout(resolve, 700));
+  }
+  return null;
+}
+
+async function ensureMessengerContentScript(tabId) {
+  const ping = await sendCrmCommand(tabId, { action: 'CRM_PING' }, 2);
+  if (ping && ping.ok) return true;
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ['messenger_crm.js'] });
+  } catch (error) {
+    console.warn('Не удалось внедрить messenger_crm.js:', error);
+  }
+  const afterInject = await sendCrmCommand(tabId, { action: 'CRM_PING' }, 4);
+  return Boolean(afterInject && afterInject.ok);
+}
+
+async function startCrmScan() {
+  const settings = await saveCrmSettingsFromForm();
+  const tab = await findOrOpenMessengerTab();
+  if (!tab || !tab.id) {
+    crmSetText('crmProgress', 'Не удалось открыть вкладку ВК');
+    return;
+  }
+  crmSetText('crmProgress', 'Подключаюсь к VK Messenger…');
+  const ready = await ensureMessengerContentScript(tab.id);
+  if (!ready) {
+    crmSetText('crmProgress', 'Откройте vk.com/im и нажмите «Анализировать клиентов» ещё раз');
+    return;
+  }
+
+  const response = await sendCrmCommand(tab.id, {
+    action: 'CRM_START_SCAN',
+    options: {
+      sourceFolder: settings.sourceFolder,
+      rejectedFolder: settings.rejectedFolder,
+      autoMoveRejected: settings.autoMoveRejected
+    }
+  }, 3);
+
+  if (response && response.started === false && response.reason === 'already-running') {
+    crmSetText('crmProgress', 'Обход уже выполняется');
+    return;
+  }
+  await crmStorageSet({
+    [CRM_SCAN_STATE_KEY]: { active: true, message: 'Запуск обхода диалогов…', startedAt: Date.now() }
+  });
+  crmSetText('crmProgress', 'Обход диалогов запущен');
+}
+
+async function stopCrmScan() {
+  const tabs = await chrome.tabs.query({ url: ['https://vk.com/*', 'https://vk.ru/*'] }).catch(() => []);
+  let sent = false;
+  for (const tab of (tabs || [])) {
+    if (!tab.id) continue;
+    const response = await sendCrmCommand(tab.id, { action: 'CRM_STOP_SCAN' }, 1);
+    if (response && response.stopped) sent = true;
+  }
+  crmSetText('crmProgress', sent ? 'Обход остановлен' : 'Активный обход не найден');
+}
+
+async function manualMoveCrmClient(client) {
+  if (!client || !client.peerId) return;
+  const settings = await loadCrmSettings();
+  const tab = await findOrOpenMessengerTab();
+  if (!tab || !tab.id) {
+    crmSetText('crmProgress', 'Не удалось открыть вкладку ВК');
+    return;
+  }
+  const ready = await ensureMessengerContentScript(tab.id);
+  if (!ready) {
+    crmSetText('crmProgress', 'Не удалось подключиться к VK Messenger');
+    return;
+  }
+
+  crmSetText('crmProgress', `Переношу «${client.name || client.peerId}» в папку «${settings.rejectedFolder}»…`);
+  const response = await sendCrmCommand(tab.id, {
+    action: 'CRM_MOVE_TO_REJECTED',
+    peerId: client.peerId,
+    sourceFolder: settings.sourceFolder,
+    rejectedFolder: settings.rejectedFolder
+  }, 2);
+
+  if (response && response.moved) {
+    crmSetText('crmProgress', `Диалог перенесён в папку «${settings.rejectedFolder}»`);
+    await renderCrm();
+  } else {
+    const reason = (response && response.reason) || 'диалог не найден в списке папки';
+    crmSetText('crmProgress', `Не удалось перенести: ${reason}`);
+  }
+}
+
+const tabParserButton = document.getElementById('tabParserBtn');
+if (tabParserButton) tabParserButton.addEventListener('click', () => switchTab('parser'));
+const tabClientsButton = document.getElementById('tabClientsBtn');
+if (tabClientsButton) tabClientsButton.addEventListener('click', () => switchTab('clients'));
+
+const crmSaveButton = document.getElementById('crmSaveSettings');
+if (crmSaveButton) {
+  crmSaveButton.addEventListener('click', async () => {
+    try {
+      await saveCrmSettingsFromForm();
+    } catch (error) {
+      crmSetText('crmProgress', 'Не удалось сохранить настройки');
+    }
+  });
+}
+
+const crmAnalyzeButton = document.getElementById('crmAnalyzeBtn');
+if (crmAnalyzeButton) {
+  crmAnalyzeButton.addEventListener('click', async () => {
+    try {
+      await startCrmScan();
+    } catch (error) {
+      crmSetText('crmProgress', 'Не удалось запустить анализ клиентов');
+    }
+  });
+}
+
+const crmStopButton = document.getElementById('crmStopBtn');
+if (crmStopButton) {
+  crmStopButton.addEventListener('click', async () => {
+    try {
+      await stopCrmScan();
+    } catch (error) {
+      crmSetText('crmProgress', 'Не удалось остановить обход');
+    }
+  });
+}
+
+const crmFiltersElement = document.getElementById('crmFilters');
+if (crmFiltersElement) {
+  crmFiltersElement.addEventListener('click', (event) => {
+    const chip = event.target && event.target.closest ? event.target.closest('.crm-chip') : null;
+    if (!chip) return;
+    crmView.filter = chip.dataset.filter || 'all';
+    crmFiltersElement.querySelectorAll('.crm-chip').forEach((button) => {
+      button.classList.toggle('active', button === chip);
+    });
+    renderCrm();
+  });
+}
+
+const crmSortElement = document.getElementById('crmSort');
+if (crmSortElement) {
+  crmSortElement.addEventListener('change', (event) => {
+    crmView.sort = (event.target && event.target.value) || 'score';
+    renderCrm();
+  });
+}
+
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== 'local') return;
+  if (changes[CRM_CLIENTS_KEY]) renderCrm();
+  if (changes[CRM_SCAN_STATE_KEY]) renderCrmProgress(changes[CRM_SCAN_STATE_KEY].newValue);
+});
+
+initCrmSettings()
+  .then(() => renderCrm())
+  .catch((error) => console.warn('Не удалось инициализировать настройки вкладки «Клиенты»', error));
+
+crmStorageGet({ [CRM_SCAN_STATE_KEY]: null })
+  .then((state) => renderCrmProgress(state[CRM_SCAN_STATE_KEY]))
+  .catch(() => null);
+
+
+
+

@@ -11,7 +11,11 @@
   "host_permissions": [
     "https://yandex.ru/maps/*",
     "https://vk.com/*",
+    "https://vk.com*",
     "https://vk.ru/*",
+    "https://vk.ru*",
+    "https://googleapis.com/*",
+    "https://*.googleapis.com/*",
     "http://*/*",
     "https://*/*"
   ],
@@ -33,6 +37,16 @@
       "js": [
         "scoring.js",
         "vk_checker.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://vk.com/*",
+        "https://vk.ru/*"
+      ],
+      "js": [
+        "messenger_crm.js"
       ],
       "run_at": "document_idle"
     }

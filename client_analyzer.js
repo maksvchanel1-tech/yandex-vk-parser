@@ -1,0 +1,459 @@
+(() => {
+  'use strict';
+
+  // Модуль анализа переписки для вкладки «Клиенты». Работает в service worker (background.js)
+  // и не зависит от DOM: сначала пробуем Google Gemini, при любой ошибке — встроенный локальный анализатор.
+
+  const CRM_BASE_SCORE = 30;
+  const CRM_STATUSES = ['interested', 'waiting', 'rejected', 'success'];
+  const CRM_STATUS_LABELS = {
+    interested: 'Заинтересован',
+    waiting: 'Ждёт ответа',
+    rejected: 'Отказался',
+    success: 'Успешный'
+  };
+
+  const CRM_GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+  const CRM_GEMINI_TIMEOUT_MS = 20000;
+
+  // Прямой отказ — снимаем 60 баллов и ставим высокую уверенность.
+  const REJECTION_HARD = /(не\s*интересн\w*|не\s*нужн\w*|не\s*актуальн\w*|не\s*занима\w*|не\s*требует\w*|не\s*надо|отказ\w*|не\s*планир\w*|не\s*хотим|не\s*будем|не\s*рассматрива\w*|не\s*для\s*нас|нет,?\s*спасибо|спасибо,?\s*не\s*надо|не\s*наш\s*профиль)/i;
+  // Мягкий отказ (причина) — снимаем 35 баллов.
+  const REJECTION_SOFT = /(уже\s*есть\s*сайт|сайт\s*уже\s*есть|есть\s*свой\s*сайт|сайт\s*есть|работаем\s*с\s*другим\w*|есть\s*подрядчик|есть\s*свой\s*человек|делает\s*друг\w*|есть\s*кому\s*делать)/i;
+  // Интерес: вопросы про цену, сроки, примеры, функционал.
+  const INTEREST_PRICE = /(сколько\s*стоит|сколько\s*будет\s*стоить|цена|цену|стоимость|прайс|поч[её]м|тариф|сколько\s*по\s*деньгам)/i;
+  const INTEREST_TERMS = /(срок|сроки|сколько\s*времени|когда\s*будет|когда\s*готов|как\s*быстро|дедлайн|за\s*сколько\s*дней)/i;
+  const INTEREST_EXAMPLES = /(пример\w*|портфолио|покажите|можно\s*посмотреть|как\s*выглядит|продемонстрир\w*|кейс\w*)/i;
+  const INTEREST_FEATURES = /(функционал\w*|каталог|корзин\w*|что\s*входит|как\s*это\s*работает|оплат[ауы]|доставк\w*|личный\s*кабинет|админк\w*|интеграц\w*|форм[аы]\s*заявк\w*)/i;
+  const INTEREST_INITIATIVE = /(хочу|нужен\s*сайт|нужна\s*страница|нужен\s*лендинг|заказать|оформить|давайте\s*попробуем|готов\w*\s*обсуд\w*|интересн\w*,?\s*расскаж\w*|расскажите\s*подробнее|пришлите\s*кп|вышлите\s*кп|что\s*предлагаете)/i;
+  // Возражения (не отказ).
+  const OBJECTION_PATTERN = /(дорого|дороговато|не\s*по\s*карману|нет\s*денег|дешевле|скидк\w*|надо\s*подумать|подумаю|позже|не\s*сейчас|позже\s*верн\w*|посоветуюсь|уточню|перезвон\w*|не\s*тороплюсь)/i;
+  // Подтверждение заказа / оплаты.
+  const SUCCESS_PATTERN = /(оплатил|оплатила|перев[её]л|перевела|оплата\s*прошла|готов\w*\s*начинать|давайте\s*начинать|приступайте|договорились,?\s*работаем|заказ\s*подтверждаю|высылаю\s*тз|отправил\s*тз|жду\s*реквизиты|скиньте\s*реквизиты)/i;
+
+  function crmClamp(value, min, max) {
+    if (!Number.isFinite(value)) return min;
+    return Math.min(max, Math.max(min, value));
+  }
+
+  function crmShorten(rawText, maxLength) {
+    const limit = maxLength || 90;
+    const text = String(rawText || '').replace(/\s+/g, ' ').trim();
+    if (text.length <= limit) return text;
+    return `${text.slice(0, limit - 1)}…`;
+  }
+
+  function crmGetScoreCategory(score) {
+    const value = Number(score);
+    if (!Number.isFinite(value)) return 'Минимальная';
+    if (value >= 70) return 'Высокая';
+    if (value >= 45) return 'Средняя';
+    if (value >= 20) return 'Низкая';
+    return 'Минимальная';
+  }
+
+  function crmGetStatusLabel(status) {
+    return CRM_STATUS_LABELS[status] || CRM_STATUS_LABELS.waiting;
+  }
+
+  function crmGetMessages(client) {
+    const list = client && Array.isArray(client.messages) ? client.messages : [];
+    return list
+      .filter((message) => message && String(message.text || '').trim())
+      .map((message) => ({
+        text: String(message.text).replace(/\s+/g, ' ').trim(),
+        outgoing: message.outgoing === true,
+        time: String(message.timeLabel || message.datetime || '').trim()
+      }));
+  }
+
+  function crmHasQuestion(rawText) {
+    return /\?/.test(String(rawText || ''));
+  }
+
+  // ===== Встроенный локальный анализатор (работает без сети) =====
+
+  function crmAnalyzeLocally(client) {
+    const messages = crmGetMessages(client);
+    const incoming = messages.filter((message) => message.outgoing !== true);
+    const outgoing = messages.filter((message) => message.outgoing === true);
+    const incomingTexts = incoming.map((message) => message.text);
+    const lastIncoming = incomingTexts[incomingTexts.length - 1] || '';
+    const tailText = incomingTexts.slice(-6).join(' \n ');
+    const allIncomingText = incomingTexts.join(' \n ');
+
+    const positive = [];
+    const negative = [];
+    const objections = [];
+    let score = CRM_BASE_SCORE;
+    let status = 'waiting';
+    let confidence = 0.7;
+    let reason = '';
+    let nextAction = '';
+    let rejectionReason = null;
+
+    const dialogueSummary = incoming.length > 0
+      ? `Мы написали ${outgoing.length} сообщ., клиент ответил ${incoming.length} сообщ. Последнее сообщение клиента: «${crmShorten(lastIncoming, 120)}»`
+      : outgoing.length > 0
+        ? `Мы написали ${outgoing.length} сообщ., ответа клиента пока нет.`
+        : 'Сообщений в переписке не найдено.';
+
+    if (incoming.length === 0) {
+      return {
+        status: 'waiting',
+        score,
+        confidence: 0.75,
+        summary: dialogueSummary,
+        reason: outgoing.length > 0 ? 'Клиент ещё не ответил на наше сообщение' : 'Нет сообщений для анализа',
+        positive,
+        negative,
+        objections,
+        rejectionReason: null,
+        nextAction: 'Напомнить о себе через 2–3 дня. Не переносить в отказ и не списывать баллы',
+        probability: null
+      };
+    }
+
+    const successMatch = tailText.match(SUCCESS_PATTERN);
+    const hardRejectionMatch = tailText.match(REJECTION_HARD);
+    const softRejectionMatch = tailText.match(REJECTION_SOFT);
+    const interestSignals = [];
+
+    if (INTEREST_PRICE.test(tailText)) interestSignals.push({ weight: 20, label: 'Спрашивает про цену' });
+    if (INTEREST_TERMS.test(tailText)) interestSignals.push({ weight: 15, label: 'Спрашивает про сроки' });
+    if (INTEREST_EXAMPLES.test(tailText)) interestSignals.push({ weight: 12, label: 'Просит примеры/портфолио' });
+    if (INTEREST_FEATURES.test(tailText)) interestSignals.push({ weight: 12, label: 'Уточняет функционал' });
+    if (INTEREST_INITIATIVE.test(tailText)) interestSignals.push({ weight: 20, label: 'Проявляет инициативу' });
+
+    // Клиент уже писал несколько раз, задаёт вопросы.
+    const clientRepliesALot = incoming.length >= 3;
+    const lastHasQuestion = crmHasQuestion(lastIncoming);
+
+    // Возражения фиксируем всегда — они полезны даже при интересе.
+    const objectionMatch = tailText.match(OBJECTION_PATTERN);
+    if (objectionMatch) {
+      objections.push(`Возражение: «${crmShorten(objectionMatch[0], 60)}»`);
+    }
+    if (successMatch) {
+      status = 'success';
+      score += 60;
+      confidence = 0.9;
+      positive.push(`Клиент подтвердил заказ: «${crmShorten(successMatch[0], 60)}»`);
+      reason = 'Есть подтверждение заказа или оплаты';
+      nextAction = 'Перевести в работу и зафиксировать этап «Заказали»';
+    } else if (hardRejectionMatch) {
+      status = 'rejected';
+      score -= 60;
+      confidence = 0.95;
+      rejectionReason = `Прямой отказ: «${crmShorten(hardRejectionMatch[0], 60)}»`;
+      negative.push(rejectionReason);
+      reason = 'Клиент прямо отказался от предложения';
+      nextAction = 'Не тратить время: перенести диалог в папку отказавшихся';
+    } else if (softRejectionMatch && !lastHasQuestion) {
+      status = 'rejected';
+      score -= 35;
+      confidence = 0.9;
+      rejectionReason = `Отказ по причине: «${crmShorten(softRejectionMatch[0], 60)}»`;
+      negative.push(rejectionReason);
+      reason = 'Клиент отказался: есть свой сайт или другой подрядчик';
+      nextAction = 'Перенести в папку отказавшихся, вернуться не раньше чем через 6 месяцев';
+    } else if (interestSignals.length > 0) {
+      status = 'interested';
+      interestSignals.forEach((signal) => {
+        score += signal.weight;
+        positive.push(`${signal.label}: «${crmShorten(lastIncoming, 70)}»`);
+      });
+      if (lastHasQuestion) {
+        score += 8;
+        positive.push('Задаёт вопрос — готов к диалогу');
+      }
+      if (clientRepliesALot) {
+        score += 5;
+        positive.push(`Клиент активно отвечает (${incoming.length} сообщений)`);
+      }
+      if (objectionMatch) {
+        score -= 8;
+        negative.push(`Возражение по цене/срокам: «${crmShorten(objectionMatch[0], 60)}»`);
+      }
+      confidence = crmClamp(0.8 + 0.03 * interestSignals.length, 0.8, 0.95);
+      reason = `Есть интерес: ${interestSignals.map((signal) => signal.label.toLowerCase()).join(', ')}`;
+      nextAction = 'Ответить в течение дня, прислать бесплатный пример главной страницы и вилку цен';
+    } else if (objectionMatch) {
+      status = 'waiting';
+      score -= /дорого|дороговато|дешевле|нет\s*денег/i.test(objectionMatch[0]) ? 10 : 0;
+      confidence = 0.72;
+      negative.push(objections[0]);
+      reason = 'Клиент взял паузу или возражает — явного отказа нет';
+      nextAction = 'Снять возражение: предложить поэтапную оплату и минимальный вариант';
+    } else {
+      status = 'waiting';
+      confidence = 0.7;
+      reason = 'Вежливый или нейтральный ответ без явного интереса';
+      nextAction = 'Задать уточняющий вопрос и предложить бесплатный пример главной страницы';
+    }
+
+    if (clientRepliesALot) positive.push(`В переписке ${incoming.length} входящих и ${outgoing.length} исходящих сообщений`);
+    if (allIncomingText.length > 400) positive.push('Развёрнутая переписка — клиент вовлечён в диалог');
+
+    score = crmClamp(Math.round(score), 0, 100);
+
+    return {
+      status,
+      score,
+      confidence: crmClamp(Number(confidence.toFixed(2)), 0, 1),
+      summary: dialogueSummary,
+      reason,
+      positive: positive.slice(0, 6),
+      negative: negative.slice(0, 6),
+      objections: objections.slice(0, 4),
+      rejectionReason,
+      nextAction,
+      probability: null
+    };
+  }
+  // ===== Нормализация и страховки результата (общие для ИИ и локального анализатора) =====
+
+  function crmToTextList(rawList, limit) {
+    if (!Array.isArray(rawList)) return [];
+    return rawList
+      .map((item) => (typeof item === 'string' ? item : (item && (item.text || item.signal || item.description))))
+      .map((item) => crmShorten(item, 160))
+      .filter(Boolean)
+      .slice(0, limit || 6);
+  }
+
+  function crmNormalizeStatus(rawStatus, fallbackStatus) {
+    if (CRM_STATUSES.includes(rawStatus)) return rawStatus;
+    const normalized = String(rawStatus || '').toLowerCase();
+    if (!normalized) return fallbackStatus;
+    if (/interest|заинтерес|hot|т[её]пл/.test(normalized)) return 'interested';
+    if (/reject|отказ|no_need|неинтерес/.test(normalized)) return 'rejected';
+    if (/success|успеш|paid|оплат|заказ/.test(normalized)) return 'success';
+    if (/wait|ожид|needs_follow|молч/.test(normalized)) return 'waiting';
+    return fallbackStatus;
+  }
+
+  function crmNormalizeAnalysis(raw, client, source) {
+    const messages = crmGetMessages(client);
+    const incoming = messages.filter((message) => message.outgoing !== true);
+    const fallback = crmAnalyzeLocally(client);
+    const safeRaw = raw && typeof raw === 'object' ? raw : {};
+
+    let status = crmNormalizeStatus(safeRaw.status, fallback.status);
+
+    let score = Number(safeRaw.score);
+    if (!Number.isFinite(score)) score = fallback.score;
+    score = crmClamp(Math.round(score), 0, 100);
+
+    let confidence = Number(safeRaw.confidence);
+    if (!Number.isFinite(confidence)) confidence = fallback.confidence;
+    if (confidence > 1) confidence /= 100;
+    confidence = crmClamp(Number(confidence.toFixed(2)), 0, 1);
+
+    const summary = crmShorten(safeRaw.summary || safeRaw.dialogueSummary, 700) || fallback.summary;
+    const reason = crmShorten(safeRaw.reason || safeRaw.scoreReason, 240) || fallback.reason;
+    const nextAction = crmShorten(safeRaw.nextAction || safeRaw.next_action || safeRaw.recommendation, 240) || fallback.nextAction;
+    let rejectionReason = crmShorten(safeRaw.rejectionReason || safeRaw.rejection_reason, 200) || null;
+    const positive = crmToTextList(safeRaw.positive || safeRaw.positive_signals, 6);
+    const negative = crmToTextList(safeRaw.negative || safeRaw.negative_signals, 6);
+    const objections = crmToTextList(safeRaw.objections, 4);
+
+    // ===== Жёсткие страховки: их нельзя нарушать даже ИИ =====
+    const allIncomingText = incoming.map((message) => message.text).join(' \n ');
+
+    // 1) Клиент вообще не ответил — это не отказ и не повод списывать баллы.
+    if (incoming.length === 0) {
+      status = 'waiting';
+      score = crmClamp(Math.max(score, CRM_BASE_SCORE), 0, 100);
+      rejectionReason = null;
+    }
+
+    // 2) Отказ засчитываем только при явных словах отказа в переписке.
+    if (status === 'rejected' && !REJECTION_HARD.test(allIncomingText) && !REJECTION_SOFT.test(allIncomingText)) {
+      status = 'waiting';
+      rejectionReason = null;
+    }
+
+    // 3) Мягкий отказ без высокой уверенности считаем нейтральным ожиданием.
+    if (status === 'rejected' && confidence < 0.85 && !REJECTION_HARD.test(allIncomingText)) {
+      status = 'waiting';
+      rejectionReason = null;
+    }
+
+    return {
+      status,
+      statusLabel: crmGetStatusLabel(status),
+      score,
+      category: crmGetScoreCategory(score),
+      confidence,
+      summary,
+      reason,
+      positive: positive.length > 0 ? positive : fallback.positive,
+      negative: negative.length > 0 ? negative : fallback.negative,
+      objections: objections.length > 0 ? objections : fallback.objections,
+      rejectionReason,
+      nextAction,
+      probability: null,
+      history_complete: Boolean(client && client.history_complete === true),
+      source: source === 'gemini' ? 'gemini' : 'local',
+      analyzedAt: Date.now()
+    };
+  }
+  // ===== Google Gemini API =====
+
+  function crmBuildPrompt(client) {
+    const messages = crmGetMessages(client);
+    const transcript = messages.slice(-120)
+      .map((message) => `${message.outgoing ? 'МЫ (фрилансер)' : 'КЛИЕНТ'}${message.time ? ` [${message.time}]` : ''}: ${message.text}`)
+      .join('\n');
+
+    return [
+      'Ты — ассистент CRM для фрилансера-разработчика сайтов. Он пишет владельцам малого бизнеса в VK и предлагает сайт с каталогом и корзиной.',
+      'Проанализируй переписку и верни СТРОГО JSON без пояснений и без markdown.',
+      '',
+      'Правила классификации (нарушать нельзя):',
+      '1. status = "rejected" ТОЛЬКО при явном отказе клиента ("неинтересно", "не нужно", "не занимаюсь", "не актуально", "уже есть сайт", "работаем с другим"). Штраф к score: -60 за прямой отказ, -35 за мягкий. confidence >= 0.9.',
+      '2. Простой вежливый ответ ("Спасибо!", "Хорошо", "Ок") без интереса — status = "waiting", НЕ отказ.',
+      '3. Клиент вообще не ответил после нашего сообщения — status = "waiting", баллы не списываются, в отказ не переносить.',
+      '4. Клиент спрашивает про цену, сроки, примеры, функционал — status = "interested", базовые 30 баллов плюс бонус +12..+20 за каждый вопрос.',
+      '5. status = "success" только если клиент подтвердил заказ или оплату.',
+      '6. Базовый score = 30. Итоговый score — целое число 0..100. status и score независимы.',
+      '7. probability всегда null (статистики сделок ещё нет).',
+      '',
+      'Формат ответа (JSON):',
+      '{"status":"interested|waiting|rejected|success","score":0,"confidence":0.0,"summary":"краткая сводка переписки","reason":"краткая причина оценки","positive":["..."],"negative":["..."],"objections":["..."],"rejectionReason":null,"nextAction":"рекомендация следующего шага","probability":null}',
+      '',
+      `Клиент: ${client && client.name ? client.name : 'без имени'}`,
+      `Полнота истории: ${client && client.history_complete === true ? 'полная' : 'частичная'}`,
+      'Переписка (в хронологическом порядке):',
+      transcript || '(нет сообщений)'
+    ].join('\n');
+  }
+
+  function crmExtractGeminiText(data) {
+    if (!data || typeof data !== 'object') return '';
+    const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+    for (const candidate of candidates) {
+      const parts = candidate && candidate.content && Array.isArray(candidate.content.parts) ? candidate.content.parts : [];
+      const text = parts.map((part) => (part && typeof part.text === 'string' ? part.text : '')).join('').trim();
+      if (text) return text;
+    }
+    if (typeof data.text === 'string') return data.text;
+    if (typeof data.response === 'string') return data.response;
+    return '';
+  }
+
+  function crmParseJsonLoose(rawText) {
+    const text = String(rawText || '').trim();
+    if (!text) return null;
+    const cleaned = text.replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
+    try {
+      const direct = JSON.parse(cleaned);
+      if (direct && typeof direct === 'object') return direct;
+    } catch (error) {
+      // пробуем вырезать JSON из текста ниже
+    }
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start === -1 || end === -1 || end <= start) return null;
+    try {
+      const parsed = JSON.parse(cleaned.slice(start, end + 1));
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function crmBuildGeminiEndpoints(apiKey) {
+    const endpoints = [];
+    CRM_GEMINI_MODELS.forEach((model) => {
+      endpoints.push(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`);
+    });
+    CRM_GEMINI_MODELS.forEach((model) => {
+      endpoints.push(`https://googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`);
+    });
+    return endpoints;
+  }
+
+  async function crmRequestGemini(client, apiKey) {
+    const key = String(apiKey || '').trim();
+    if (!key) return null;
+    const body = {
+      contents: [{ role: 'user', parts: [{ text: crmBuildPrompt(client) }] }],
+      generationConfig: { responseMimeType: 'application/json', temperature: 0.1 }
+    };
+
+    for (const endpoint of crmBuildGeminiEndpoints(key)) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), CRM_GEMINI_TIMEOUT_MS);
+      try {
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': key
+          },
+          body: JSON.stringify(body)
+        });
+        if (!response.ok) {
+          console.warn('[CRM Analyzer] Gemini вернул ошибку:', response.status);
+          continue;
+        }
+        const data = await response.json();
+        const parsed = crmParseJsonLoose(crmExtractGeminiText(data));
+        if (!parsed) {
+          console.warn('[CRM Analyzer] Gemini вернул не-JSON ответ, переключаюсь на локальный анализатор');
+          continue;
+        }
+        return crmNormalizeAnalysis(parsed, client, 'gemini');
+      } catch (error) {
+        console.warn('[CRM Analyzer] Запрос к Gemini не удался:', (error && error.message) || error);
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+    return null;
+  }
+  // ===== Точка входа: Gemini, а при любой ошибке — локальный анализатор =====
+
+  async function crmAnalyzeDialog(client, apiKey) {
+    let analysis = null;
+    const key = String(apiKey || '').trim();
+    if (key) {
+      try {
+        analysis = await crmRequestGemini(client, key);
+      } catch (error) {
+        console.warn('[CRM Analyzer] Ошибка обращения к Gemini, используется локальный анализатор:', (error && error.message) || error);
+        analysis = null;
+      }
+    }
+    if (!analysis) {
+      analysis = crmNormalizeAnalysis(crmAnalyzeLocally(client), client, 'local');
+    }
+    // Инварианты, которые нельзя нарушить ни при каком источнике.
+    analysis.probability = null;
+    analysis.history_complete = Boolean(client && client.history_complete === true);
+    analysis.category = crmGetScoreCategory(analysis.score);
+    analysis.statusLabel = crmGetStatusLabel(analysis.status);
+    return analysis;
+  }
+
+  const api = {
+    BASE_SCORE: CRM_BASE_SCORE,
+    STATUSES: CRM_STATUSES,
+    STATUS_LABELS: CRM_STATUS_LABELS,
+    GEMINI_MODELS: CRM_GEMINI_MODELS,
+    getScoreCategory: crmGetScoreCategory,
+    getStatusLabel: crmGetStatusLabel,
+    analyzeLocally: crmAnalyzeLocally,
+    normalizeAnalysis: crmNormalizeAnalysis,
+    buildPrompt: crmBuildPrompt,
+    requestGemini: crmRequestGemini,
+    analyzeDialog: crmAnalyzeDialog,
+    parseJsonLoose: crmParseJsonLoose
+  };
+
+  if (typeof globalThis !== 'undefined') globalThis.CrmAnalyzer = api;
+  else if (typeof self !== 'undefined') self.CrmAnalyzer = api;
+})();

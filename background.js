@@ -1,3 +1,10 @@
+// Анализатор переписки для вкладки «Клиенты» (Gemini + локальный резервный анализатор).
+try {
+  importScripts('client_analyzer.js');
+} catch (error) {
+  console.warn('[CRM Analyzer] Не удалось загрузить client_analyzer.js:', (error && error.message) || error);
+}
+
 function waitForTabComplete(tabId, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     const cleanup = () => {
@@ -708,6 +715,41 @@ async function handleVerifyWebsitesRequest(message) {
   return { siteStatus: 'no_website', detectedSiteUrl: '' };
 }
 
+// ===== CRM: анализ переписки клиента (Gemini с автоматическим откатом на локальный анализатор) =====
+
+async function handleCrmAnalyzeDialog(message) {
+  const client = message && message.client && typeof message.client === 'object' ? message.client : {};
+  const state = await chrome.storage.local.get({ crmSettings: {} });
+  const settings = state.crmSettings && typeof state.crmSettings === 'object' ? state.crmSettings : {};
+  const apiKey = String(settings.geminiApiKey || '').trim();
+
+  if (typeof CrmAnalyzer === 'object' && CrmAnalyzer !== null && typeof CrmAnalyzer.analyzeDialog === 'function') {
+    const analysis = await CrmAnalyzer.analyzeDialog(client, apiKey);
+    return { analysis };
+  }
+
+  console.warn('[CRM Analyzer] client_analyzer.js не загружен — возвращаю аварийный нейтральный результат');
+  return {
+    analysis: {
+      status: 'waiting',
+      statusLabel: 'Ждёт ответа',
+      score: 30,
+      category: 'Низкая',
+      confidence: 0.5,
+      summary: 'Анализ недоступен',
+      reason: 'Модуль анализа не загружен',
+      positive: [],
+      negative: [],
+      objections: [],
+      rejectionReason: null,
+      nextAction: 'Повторить анализ позже',
+      probability: null,
+      history_complete: Boolean(client.history_complete === true),
+      source: 'local'
+    }
+  };
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.action === 'PARSE_ORG_CARD' && typeof message.url === 'string') {
     inspectOrganizationInBackgroundTab(message.url)
@@ -734,6 +776,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((error) => {
         console.error('[Site Verifier] Ошибка проверки сайтов-кандидатов:', error);
         sendResponse({ siteStatus: 'uncertain', detectedSiteUrl: '' });
+      });
+    return true;
+  }
+
+  if (message?.action === 'CRM_ANALYZE_DIALOG') {
+    handleCrmAnalyzeDialog(message)
+      .then(sendResponse)
+      .catch((error) => {
+        console.error('[CRM Analyzer] Ошибка анализа переписки:', error);
+        sendResponse({ analysis: null, error: (error && error.message) || String(error) });
       });
     return true;
   }

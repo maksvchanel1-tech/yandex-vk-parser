@@ -1372,9 +1372,200 @@
     }
   }
 
-  // Перенос всех диалогов, убранных из «Фриланса» на этапе 1, в папку отказавшихся.
-  // Поиск ВКонтакте не используется: переключаемся на «Все», прокручиваем общий список
-  // диалогов (шаг 250 px, пауза 450 мс, без лимита 30 прокруток — до конца списка) и ищем точный peerId.
+  // Текущий peerId открытого диалога из адресной строки (/im/convo/-123456 или /im/convo/123456).
+  function getCurrentDialogPeerIdFromUrl() {
+    const href = String((window.location && window.location.href) || '');
+    const match = href.match(/\/im\/convo\/(-?\d+)/) || href.match(/[?&](?:sel|peer|id)=(-?\d+)/);
+    return match ? String(match[1]) : '';
+  }
+
+  // Видимые элементы левого списка диалогов (.ConvoListItem / [role="listitem"]).
+  function getVisibleDialogListItems() {
+    const root = findDialogsRoot();
+    const scope = root || document;
+    let nodes = [];
+    try {
+      nodes = Array.from(scope.querySelectorAll('.ConvoListItem, [role="listitem"]')).filter(isVisible);
+    } catch (error) {
+      nodes = [];
+    }
+    // Если корень списка не определён — не берём элементы из правой панели (лента сообщений).
+    if (!root) {
+      nodes = nodes.filter((node) => {
+        const rect = node.getBoundingClientRect();
+        return rect.left < window.innerWidth * 0.6;
+      });
+    }
+    return nodes.filter((node) => !nodes.some((other) => other !== node && other.contains(node)));
+  }
+
+  // Активный (выделенный) элемент левого списка диалогов.
+  function findActiveDialogListItem(peerId) {
+    const id = String(peerId || '').trim();
+    if (id) {
+      const exact = findExactPeerDialogElement(id);
+      if (exact) return exact;
+    }
+    const root = findDialogsRoot();
+    const scope = root || document;
+    const items = Array.from(scope.querySelectorAll('.ConvoListItem, [role="listitem"]')).filter(isVisible);
+    return items.find((item) => {
+      const className = String(item.className || '');
+      if (/(?:^|\s)ConvoListItem--(?:active|selected|current)(?:\s|$)/i.test(className)) return true;
+      if (/(?:^|\s)(?:active|selected|current)(?:\s|$)/i.test(className)) return true;
+      return item.getAttribute('aria-current') === 'true' || item.getAttribute('aria-selected') === 'true';
+    }) || null;
+  }
+
+  // Открывает меню открытого диалога: активный элемент левого списка через openMenuForListItem,
+  // либо кнопка «...» / «Действия» в шапке открытого чата.
+  async function openMenuForCurrentDialog(peerId, clickedItem) {
+    const activeItem = findActiveDialogListItem(peerId)
+      || (clickedItem && clickedItem.isConnected ? clickedItem : null);
+    if (activeItem && activeItem.isConnected) {
+      try {
+        await openMenuForListItem(activeItem);
+      } catch (error) {
+        // пробуем запасной вариант — кнопку в шапке
+      }
+      await pause(200);
+      if (findMenuItemByLabel('Добавить в папку') || findAddToFolderMenuItem()) return true;
+      closeContextMenu();
+      await pause(150);
+    }
+
+    const headerButtons = Array.from(document.querySelectorAll('button[aria-label], [role="button"][aria-label]'))
+      .filter((element) => isVisible(element)
+        && /действ|ещё|еще|меню|управлен|more|actions/i.test(element.getAttribute('aria-label') || ''));
+    for (const button of headerButtons) {
+      try {
+        simulateRealClick(button);
+      } catch (error) {
+        continue;
+      }
+      await pause(500);
+      if (findMenuItemByLabel('Добавить в папку') || findAddToFolderMenuItem()) return true;
+      closeContextMenu();
+      await pause(150);
+    }
+    return false;
+  }
+
+  // Этап 2: переключаемся на «Все», реально открываем чаты из левого списка по очереди,
+  // сверяем peerId из URL и имя в шапке с очередью pendingMoveToRejected и переносим подходящих.
+  // Поиск ВКонтакте не используется.
+  // Добавляет открытый диалог в папку отказавшихся: меню текущего диалога → «Добавить в папку»
+  // → чекбокс папки. Подтверждение — повторная проверка aria-checked === "true".
+  async function ensureCurrentDialogAddedToRejected(peerId, rejectedFolder, clickedItem) {
+    const openFolderSubmenu = async () => {
+      if (!(await openMenuForCurrentDialog(peerId, clickedItem))) return false;
+      const addItem = findMenuItemByLabel('Добавить в папку') || findAddToFolderMenuItem();
+      if (!addItem) {
+        closeContextMenu();
+        return false;
+      }
+      try {
+        simulateRealClick(addItem);
+      } catch (error) {
+        closeContextMenu();
+        return false;
+      }
+      await pause(500);
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        if (findFolderCheckbox(rejectedFolder)) return true;
+        await pause(200);
+      }
+      return false;
+    };
+
+    try {
+      if (!(await openFolderSubmenu())) return false;
+      const box = findFolderCheckbox(rejectedFolder);
+      if (box && box.getAttribute('aria-checked') === 'true') {
+        closeContextMenu();
+        await pause(200);
+        return true;
+      }
+      if (box) {
+        try {
+          simulateRealClick(box);
+        } catch (error) {
+          closeContextMenu();
+          return false;
+        }
+        await pause(400);
+      }
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const current = findFolderCheckbox(rejectedFolder);
+        if (current && current.getAttribute('aria-checked') === 'true') {
+          closeContextMenu();
+          await pause(200);
+          return true;
+        }
+        if (!current) {
+          closeContextMenu();
+          await pause(200);
+          if (await openFolderSubmenu()) {
+            const reopenedBox = findFolderCheckbox(rejectedFolder);
+            if (reopenedBox && reopenedBox.getAttribute('aria-checked') === 'true') {
+              closeContextMenu();
+              await pause(200);
+              return true;
+            }
+          }
+          break;
+        }
+        await pause(200);
+      }
+      closeContextMenu();
+      await pause(200);
+      return false;
+    } catch (error) {
+      closeContextMenu();
+      return false;
+    }
+  }
+
+  // Переносит подтверждённый (открытый) диалог в папку отказавшихся и сохраняет результат в storage.
+  // Возвращает { added, timedOut }. folderMoved = true пишется только после подтверждения VK.
+  async function transferOpenedDialogToRejected(client, currentPeerId, rejectedFolder, clickedItem) {
+    let added = false;
+    let timedOut = false;
+    try {
+      const result = await withCrmTimeout(
+        ensureCurrentDialogAddedToRejected(currentPeerId || client.peerId, rejectedFolder, clickedItem),
+        STAGE2_CLIENT_TIMEOUT_MS
+      );
+      if (result.timedOut) {
+        timedOut = true;
+        console.warn('[CRM Messenger] Таймаут при переносе диалога:', client.name || client.peerId);
+        closeContextMenu();
+      } else if (result.error) {
+        console.warn('[CRM Messenger] Ошибка переноса диалога:', client.name || client.peerId, result.error);
+        closeContextMenu();
+      } else {
+        added = result.value === true;
+      }
+    } catch (error) {
+      console.warn('[CRM Messenger] Исключение при переносе диалога:', client.name || client.peerId, error);
+      closeContextMenu();
+    }
+    if (added) {
+      await upsertClient({
+        peerId: client.peerId,
+        folderMoved: true,
+        folderMovedAt: Date.now(),
+        folderMoveReason: ''
+      });
+    } else {
+      await upsertClient({
+        peerId: client.peerId,
+        folderMoveReason: 'add-to-folder-failed'
+      });
+    }
+    return { added, timedOut };
+  }
+
   async function movePendingDialogsToRejected(pending, rejectedFolder) {
     const list = Array.isArray(pending) ? pending.filter((item) => item && item.peerId) : [];
     if (list.length === 0) return { moved: 0, failed: 0, timedOut: 0 };
@@ -1392,13 +1583,21 @@
     });
 
     const failedClients = [];
+    const visitedListItems = new Set();
+    const visitedChatPeerIds = new Set();
+    const visitedChatNames = new Set();
+    const attemptedClientIds = new Set();
     let moved = 0;
     let failed = 0;
     let timedOut = 0;
-    const step = 250;
-    const pauseMs = 450;
-    const maxScrolls = 1000; // без лимита в 30 прокруток; конец списка определяется по застою scrollTop
+    const step = 350;
+    const pauseMs = 500;
+    const maxScrolls = 1000; // страховка от бесконечного цикла; конец списка — 5 неизменных scrollTop
+    const syncPendingQueue = () => {
+      pendingMoveToRejected = failedClients.concat(Array.from(remaining.values()));
+    };
 
+    // Возвращаем левый список диалогов в самый верх.
     let container = findDialogScrollContainer();
     if (container) {
       try {
@@ -1413,59 +1612,87 @@
 
     for (let scrollIndex = 0; scrollIndex <= maxScrolls; scrollIndex += 1) {
       if (stopRequested) break;
-      const visibleClients = Array.from(remaining.values())
-        .filter((client) => Boolean(findExactPeerDialogElement(client.peerId)));
-      for (const client of visibleClients) {
+      if (remaining.size === 0) break;
+      const visibleItems = getVisibleDialogListItems();
+
+      for (const itemElement of visibleItems) {
         if (stopRequested) break;
-        if (!remaining.has(client.peerId)) continue;
+        if (remaining.size === 0) break;
+        if (!itemElement || !itemElement.isConnected) continue;
+        if (visitedListItems.has(itemElement)) continue;
+        visitedListItems.add(itemElement);
+
+        const titleElement = itemElement.querySelector('.PeerTitle__title');
+        const visibleName = normalizeName(textOf(titleElement || itemElement));
+        const dataPeerId = String(
+          itemElement.getAttribute('data-peer-id')
+          || itemElement.getAttribute('data-peer')
+          || itemElement.getAttribute('data-dialog-id')
+          || ''
+        ).trim();
+        const queueNames = Array.from(remaining.values()).map((client) => normalizeName(client.name)).filter(Boolean);
+        const queuePeerIds = new Set(Array.from(remaining.values()).map((client) => client.peerId));
+        if (dataPeerId && visitedChatPeerIds.has(dataPeerId)) continue;
+        // Повторно не открываем уже проверенный чат, если его имя больше не в очереди на перенос.
+        if (visibleName && visitedChatNames.has(visibleName) && !queueNames.includes(visibleName)) continue;
+        const nameMatches = Boolean(visibleName)
+          && queueNames.some((queueName) => visibleName === queueName || visibleName.includes(queueName) || queueName.includes(visibleName));
+        const peerMatches = Boolean(dataPeerId) && queuePeerIds.has(dataPeerId);
+        // Чужой чат (есть имя и data-peer-id, но ни то, ни другое не из очереди) — не открываем.
+        if (visibleName && dataPeerId && !nameMatches && !peerMatches) continue;
+
+        const clickTarget = itemElement.querySelector('a[href*="/im/convo/"]') || itemElement;
+        if (!clickTarget || clickTarget.isConnected === false) continue;
+        try {
+          simulateRealClick(clickTarget);
+        } catch (error) {
+          try {
+            clickTarget.click();
+          } catch (innerError) {
+            continue;
+          }
+        }
+        await pause(700);
+
+        const currentPeerId = getCurrentDialogPeerIdFromUrl();
+        const headerName = normalizeName(getPeerNameFromHeader());
+        if (currentPeerId) visitedChatPeerIds.add(currentPeerId);
+        if (headerName) visitedChatNames.add(headerName);
+        if (dataPeerId) visitedChatPeerIds.add(dataPeerId);
+        if (visibleName) visitedChatNames.add(visibleName);
+
+        const matchedClient = Array.from(remaining.values()).find((client) => {
+          if (currentPeerId && client.peerId === currentPeerId) return true;
+          const clientName = normalizeName(client.name);
+          return Boolean(headerName && clientName && headerName === clientName);
+        });
+        if (!matchedClient) continue;
+        if (attemptedClientIds.has(matchedClient.peerId)) continue;
+        attemptedClientIds.add(matchedClient.peerId);
+
         await setScanState({
-          currentPeerId: client.peerId,
-          currentName: client.name,
-          message: `Переношу в папку «${rejectedFolder}»: ${client.name || client.peerId}`
+          currentPeerId: matchedClient.peerId,
+          currentName: matchedClient.name,
+          message: `Переношу в папку «${rejectedFolder}»: ${matchedClient.name || matchedClient.peerId}`
         });
 
-        let added = false;
-        try {
-          const result = await withCrmTimeout(
-            addVisibleDialogToRejected(client.peerId, rejectedFolder),
-            STAGE2_CLIENT_TIMEOUT_MS
-          );
-          if (result.timedOut) {
-            timedOut += 1;
-            console.warn('[CRM Messenger] Таймаут при переносе диалога:', client.name || client.peerId);
-            closeContextMenu();
-            added = false;
-          } else if (result.error) {
-            console.warn('[CRM Messenger] Ошибка переноса диалога:', client.name || client.peerId, result.error);
-            closeContextMenu();
-            added = false;
-          } else {
-            added = result.value === true;
-          }
-        } catch (error) {
-          console.warn('[CRM Messenger] Исключение при переносе диалога:', client.name || client.peerId, error);
-          closeContextMenu();
-          added = false;
-        }
+        const transfer = await transferOpenedDialogToRejected(
+          matchedClient,
+          currentPeerId || matchedClient.peerId,
+          rejectedFolder,
+          itemElement
+        );
+        if (transfer.timedOut) timedOut += 1;
 
         // Не допускаем повторной обработки одного клиента на одном этапе.
-        remaining.delete(client.peerId);
-        if (added) {
+        remaining.delete(matchedClient.peerId);
+        if (transfer.added) {
           moved += 1;
-          await upsertClient({
-            peerId: client.peerId,
-            folderMoved: true,
-            folderMovedAt: Date.now(),
-            folderMoveReason: ''
-          });
         } else {
           failed += 1;
-          failedClients.push({ peerId: client.peerId, name: client.name });
-          await upsertClient({
-            peerId: client.peerId,
-            folderMoveReason: 'add-to-folder-failed'
-          });
+          failedClients.push({ peerId: matchedClient.peerId, name: matchedClient.name });
         }
+        syncPendingQueue();
         await pause(300);
       }
 

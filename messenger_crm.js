@@ -20,6 +20,8 @@
   let stopRequested = false;
   // Диалоги, убранные из папки «Фриланс» на этапе 1 и ожидающие добавления в папку отказавшихся на этапе 2.
   let pendingMoveToRejected = [];
+  // Защита от повторного/параллельного запуска массового переноса и переанализа.
+  let transferInProgress = false;
 
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -870,6 +872,92 @@
     return item || findExactPeerDialogElement(id);
   }
 
+  // Видимые элементы левого списка диалогов с data-peer-id (верхнеуровневые, без вложенных дублей).
+  function getVisiblePeerListItems() {
+    const root = findDialogsRoot();
+    const scope = root || document;
+    let nodes = [];
+    try {
+      nodes = Array.from(scope.querySelectorAll('[data-peer-id]')).filter((node) => node.isConnected && isVisible(node));
+    } catch (error) {
+      nodes = [];
+    }
+    if (!root) {
+      nodes = nodes.filter((node) => node.getBoundingClientRect().left < window.innerWidth * 0.6);
+    }
+    return nodes.filter((node) => !nodes.some((other) => other !== node && other.contains(node)));
+  }
+
+  // Ожидание загрузки переписки: URL с нужным peerId и обновлённое имя в шапке открытого диалога.
+  async function waitForOpenedDialog(targetPeerId, previousHeaderName) {
+    const expectedId = String(targetPeerId || '').trim();
+    const previousName = normalizeName(previousHeaderName);
+    let urlPeerId = getCurrentDialogPeerIdFromUrl();
+    let headerName = normalizeName(getPeerNameFromHeader());
+    for (let attempt = 0; attempt < 15; attempt += 1) {
+      const urlBlocked = Boolean(expectedId) && Boolean(urlPeerId) && urlPeerId !== expectedId;
+      const urlMatches = Boolean(expectedId) && urlPeerId === expectedId;
+      const headerChanged = Boolean(headerName) && headerName !== previousName;
+      if (!urlBlocked && headerChanged) return { peerId: urlPeerId, headerName };
+      if (!urlBlocked && urlMatches && Boolean(headerName)) return { peerId: urlPeerId, headerName };
+      await pause(200);
+      urlPeerId = getCurrentDialogPeerIdFromUrl();
+      headerName = normalizeName(getPeerNameFromHeader());
+    }
+    return { peerId: urlPeerId, headerName };
+  }
+
+  // Открывает конкретный элемент списка через simulateRealClick и проверяет фактического собеседника:
+  // адрес открытого диалога (peerId) и имя в шапке. При любом расхождении — { ok: false }.
+  async function openAndVerifyDialog(listItem, expected) {
+    if (!listItem || !listItem.isConnected) return { ok: false, reason: 'item-missing', peerId: '', headerName: '' };
+    const itemPeerId = String(listItem.getAttribute('data-peer-id') || '').trim();
+    const expectedPeerId = String((expected && expected.peerId) || '').trim();
+    const expectedName = normalizeName(expected && expected.name);
+    const targetPeerId = expectedPeerId || itemPeerId;
+    if (expectedPeerId && itemPeerId && itemPeerId !== expectedPeerId) {
+      return { ok: false, reason: 'peer-id-mismatch', peerId: itemPeerId, headerName: '' };
+    }
+    if (!expectedPeerId && !expectedName) {
+      return { ok: false, reason: 'no-identification-data', peerId: itemPeerId, headerName: '' };
+    }
+    const headerBefore = getPeerNameFromHeader();
+    const clickTarget = listItem.querySelector('a[href*="/im/convo/"]') || listItem;
+    if (!clickTarget || clickTarget.isConnected === false) {
+      return { ok: false, reason: 'item-detached', peerId: itemPeerId, headerName: '' };
+    }
+    try {
+      simulateRealClick(clickTarget);
+    } catch (error) {
+      try {
+        clickTarget.click();
+      } catch (innerError) {
+        return { ok: false, reason: 'click-failed', peerId: itemPeerId, headerName: '' };
+      }
+    }
+    const opened = await waitForOpenedDialog(targetPeerId, headerBefore);
+    const urlPeerId = String(opened.peerId || '').trim();
+    const headerName = normalizeName(opened.headerName);
+    if (expectedPeerId && urlPeerId && urlPeerId !== expectedPeerId) {
+      return { ok: false, reason: 'url-peer-mismatch', peerId: urlPeerId, headerName };
+    }
+    if (!expectedPeerId && itemPeerId && urlPeerId && urlPeerId !== itemPeerId) {
+      return { ok: false, reason: 'url-peer-mismatch', peerId: urlPeerId, headerName };
+    }
+    if (!headerName) {
+      return { ok: false, reason: 'name-unavailable', peerId: urlPeerId || itemPeerId, headerName: '' };
+    }
+    if (expectedName && headerName !== expectedName) {
+      return { ok: false, reason: 'name-mismatch', peerId: urlPeerId || itemPeerId, headerName };
+    }
+    return {
+      ok: true,
+      reason: '',
+      peerId: urlPeerId || itemPeerId || expectedPeerId,
+      headerName
+    };
+  }
+
   // ЭТАП 1: убирает диалог из текущей папки по точному peerId (только принадлежность к папке).
   // Возвращает: 'removed' | 'not-found' | 'menu-not-found' | 'no-folder-menu' | 'remove-failed' | 'remove-unconfirmed'.
   async function removeVisibleDialogFromSource(peerId, name) {
@@ -1566,159 +1654,125 @@
     return { added, timedOut };
   }
 
+  // Этап Г: переносит очередь клиентов в папку отказавшихся во вкладке «Все».
+  // Для каждого клиента: поиск по peerId прокруткой (шаг 600 px, пауза 200 мс) → открытие диалога →
+  // повторная сверка имени в шапке → «Добавить в папку» → чекбокс папки → подтверждение aria-checked="true".
+  // folderMoved = true пишется только после подтверждения VK. Поиск ВКонтакте не используется.
   async function movePendingDialogsToRejected(pending, rejectedFolder) {
-    const list = Array.isArray(pending) ? pending.filter((item) => item && item.peerId) : [];
-    if (list.length === 0) return { moved: 0, failed: 0, timedOut: 0 };
+    const list = Array.isArray(pending)
+      ? pending.filter((item) => item && (item.peerId || item.dialogPeerId || item.name))
+      : [];
+    const folderName = String(rejectedFolder || '').trim() || DEFAULT_REJECTED_FOLDER;
+    if (list.length === 0) return { moved: 0, failed: 0, unidentified: 0, timedOut: 0, remaining: 0 };
     const switched = await switchToAllDialogsTab();
     if (!switched) {
       await setScanState({ message: 'Вкладка «Все» не найдена — перенос в папку отказавшихся не выполнен' });
-      return { moved: 0, failed: list.length, timedOut: 0 };
+      pendingMoveToRejected = list.slice();
+      return { moved: 0, failed: list.length, unidentified: 0, timedOut: 0, remaining: list.length };
     }
 
-    const remaining = new Map();
-    list.forEach((item) => {
-      const id = String(item.peerId || '').trim();
-      if (!id || remaining.has(id)) return;
-      remaining.set(id, { peerId: id, name: String(item.name || '').trim() });
-    });
-
-    const failedClients = [];
-    const visitedListItems = new Set();
-    const visitedChatPeerIds = new Set();
-    const visitedChatNames = new Set();
-    const attemptedClientIds = new Set();
     let moved = 0;
     let failed = 0;
+    let unidentified = 0;
     let timedOut = 0;
-    const step = 350;
-    const pauseMs = 500;
-    const maxScrolls = 1000; // страховка от бесконечного цикла; конец списка — 5 неизменных scrollTop
-    const syncPendingQueue = () => {
-      pendingMoveToRejected = failedClients.concat(Array.from(remaining.values()));
-    };
+    const failedClients = [];
+    const step = 600;
+    const pauseMs = 200;
+    const maxScrolls = 200;
 
-    // Возвращаем левый список диалогов в самый верх.
-    let container = findDialogScrollContainer();
-    if (container) {
+    for (const client of list) {
+      if (stopRequested) {
+        failedClients.push(client);
+        continue;
+      }
+      const targetPeerId = String(client.dialogPeerId || client.peerId || '').trim();
+      if (!targetPeerId) {
+        unidentified += 1;
+        failed += 1;
+        failedClients.push(client);
+        continue;
+      }
+      await setScanState({
+        currentPeerId: String(client.peerId || targetPeerId),
+        currentName: client.name || `Диалог ${targetPeerId}`,
+        message: `Ищу во вкладке «Все»: ${client.name || targetPeerId}`
+      });
+
+      let listItem = findDialogListItem(targetPeerId) || findExactPeerDialogElement(targetPeerId);
+      if (!listItem) {
+        listItem = await findDialogByPeerIdScroll(targetPeerId, { step, pauseMs, maxScrolls });
+      }
+      const freshItem = listItem && listItem.isConnected ? (findExactPeerDialogElement(targetPeerId) || listItem) : null;
+      if (!freshItem) {
+        failed += 1;
+        failedClients.push(client);
+        console.warn('[CRM Messenger] Диалог не найден во вкладке «Все»:', client.name || targetPeerId);
+        continue;
+      }
+
+      // Повторная проверка: открываем диалог и сверяем имя в шапке перед добавлением в папку.
+      const verification = await openAndVerifyDialog(freshItem, {
+        peerId: targetPeerId,
+        name: client.name
+      });
+      if (!verification.ok) {
+        failed += 1;
+        unidentified += 1;
+        failedClients.push(client);
+        console.warn('[CRM Messenger] Идентификация во вкладке «Все» не подтверждена:', client.name || targetPeerId, verification.reason);
+        continue;
+      }
+
+      await setScanState({
+        currentPeerId: String(client.peerId || targetPeerId),
+        currentName: client.name || verification.headerName,
+        message: `Добавляю в папку «${folderName}»: ${client.name || verification.headerName}`
+      });
+
+      let added = false;
       try {
-        container.scrollTop = 0;
-        container.dispatchEvent(new Event('scroll', { bubbles: true }));
-      } catch (error) {
-        // пропускаем
-      }
-    }
-    await pause(600);
-    let stagnant = 0;
-
-    for (let scrollIndex = 0; scrollIndex <= maxScrolls; scrollIndex += 1) {
-      if (stopRequested) break;
-      if (remaining.size === 0) break;
-      const visibleItems = getVisibleDialogListItems();
-
-      for (const itemElement of visibleItems) {
-        if (stopRequested) break;
-        if (remaining.size === 0) break;
-        if (!itemElement || !itemElement.isConnected) continue;
-        if (visitedListItems.has(itemElement)) continue;
-        visitedListItems.add(itemElement);
-
-        const titleElement = itemElement.querySelector('.PeerTitle__title');
-        const visibleName = normalizeName(textOf(titleElement || itemElement));
-        const dataPeerId = String(
-          itemElement.getAttribute('data-peer-id')
-          || itemElement.getAttribute('data-peer')
-          || itemElement.getAttribute('data-dialog-id')
-          || ''
-        ).trim();
-        const queueNames = Array.from(remaining.values()).map((client) => normalizeName(client.name)).filter(Boolean);
-        const queuePeerIds = new Set(Array.from(remaining.values()).map((client) => client.peerId));
-        if (dataPeerId && visitedChatPeerIds.has(dataPeerId)) continue;
-        // Повторно не открываем уже проверенный чат, если его имя больше не в очереди на перенос.
-        if (visibleName && visitedChatNames.has(visibleName) && !queueNames.includes(visibleName)) continue;
-        const nameMatches = Boolean(visibleName)
-          && queueNames.some((queueName) => visibleName === queueName || visibleName.includes(queueName) || queueName.includes(visibleName));
-        const peerMatches = Boolean(dataPeerId) && queuePeerIds.has(dataPeerId);
-        // Чужой чат (есть имя и data-peer-id, но ни то, ни другое не из очереди) — не открываем.
-        if (visibleName && dataPeerId && !nameMatches && !peerMatches) continue;
-
-        const clickTarget = itemElement.querySelector('a[href*="/im/convo/"]') || itemElement;
-        if (!clickTarget || clickTarget.isConnected === false) continue;
-        try {
-          simulateRealClick(clickTarget);
-        } catch (error) {
-          try {
-            clickTarget.click();
-          } catch (innerError) {
-            continue;
-          }
-        }
-        await pause(700);
-
-        const currentPeerId = getCurrentDialogPeerIdFromUrl();
-        const headerName = normalizeName(getPeerNameFromHeader());
-        if (currentPeerId) visitedChatPeerIds.add(currentPeerId);
-        if (headerName) visitedChatNames.add(headerName);
-        if (dataPeerId) visitedChatPeerIds.add(dataPeerId);
-        if (visibleName) visitedChatNames.add(visibleName);
-
-        const matchedClient = Array.from(remaining.values()).find((client) => {
-          if (currentPeerId && client.peerId === currentPeerId) return true;
-          const clientName = normalizeName(client.name);
-          return Boolean(headerName && clientName && headerName === clientName);
-        });
-        if (!matchedClient) continue;
-        if (attemptedClientIds.has(matchedClient.peerId)) continue;
-        attemptedClientIds.add(matchedClient.peerId);
-
-        await setScanState({
-          currentPeerId: matchedClient.peerId,
-          currentName: matchedClient.name,
-          message: `Переношу в папку «${rejectedFolder}»: ${matchedClient.name || matchedClient.peerId}`
-        });
-
-        const transfer = await transferOpenedDialogToRejected(
-          matchedClient,
-          currentPeerId || matchedClient.peerId,
-          rejectedFolder,
-          itemElement
-        );
-        if (transfer.timedOut) timedOut += 1;
-
-        // Не допускаем повторной обработки одного клиента на одном этапе.
-        remaining.delete(matchedClient.peerId);
-        if (transfer.added) {
-          moved += 1;
+        const outcome = await withCrmTimeout(addVisibleDialogToRejected(targetPeerId, folderName), STAGE2_CLIENT_TIMEOUT_MS);
+        if (outcome.timedOut) {
+          timedOut += 1;
+          closeContextMenu();
+        } else if (outcome.error) {
+          closeContextMenu();
         } else {
-          failed += 1;
-          failedClients.push({ peerId: matchedClient.peerId, name: matchedClient.name });
+          added = outcome.value === true;
         }
-        syncPendingQueue();
-        await pause(300);
+      } catch (error) {
+        closeContextMenu();
+        console.warn('[CRM Messenger] Ошибка добавления в папку отказавшихся:', client.name || targetPeerId, error);
       }
+      closeContextMenu();
+      await pause(300);
 
-      if (stopRequested) break;
-      if (remaining.size === 0) break;
-      container = container && container.isConnected ? container : findDialogScrollContainer();
-      if (!container) break;
-      const scrolled = scrollDialogContainerBy(container, step);
-      await pause(pauseMs);
-      if (!scrolled) {
-        stagnant += 1;
-        if (stagnant >= 5) break;
+      if (added) {
+        moved += 1;
+        // Прогресс сохраняем после каждого подтверждённого VK переноса.
+        if (client.peerId) {
+          await upsertClient({
+            peerId: String(client.peerId),
+            folderMoved: true,
+            folderMovedAt: Date.now(),
+            folderMoveReason: ''
+          });
+        }
       } else {
-        stagnant = 0;
+        failed += 1;
+        failedClients.push(client);
+        if (client.peerId) {
+          await upsertClient({
+            peerId: String(client.peerId),
+            folderMoveReason: 'add-to-folder-failed'
+          });
+        }
       }
     }
 
-    // Не найденные/неподтверждённые клиенты остаются в очереди для повторного запуска.
-    Array.from(remaining.values()).forEach((client) => {
-      failed += 1;
-      failedClients.push({ peerId: client.peerId, name: client.name });
-    });
     pendingMoveToRejected = failedClients.slice();
-
-    console.log('[CRM Messenger] Этап 2 (добавить в папку отказавшихся):', { moved, failed, timedOut, rejectedFolder });
-    return { moved, failed, timedOut };
+    console.log('[CRM Messenger] Этап Г (добавить в папку отказавшихся):', { moved, failed, unidentified, timedOut, folderName });
+    return { moved, failed, unidentified, timedOut, remaining: failedClients.length };
   }
 
   function openContextMenu(element) {
@@ -2185,33 +2239,45 @@
   // находим диалог прокруткой по точному peerId (без поиска ВКонтакте), открываем его
   // через simulateRealClick и запускаем принудительный ИИ-переанализ только этого клиента.
   async function reanalyzeClientByPeerId(message) {
-    if (scanning) return { ok: false, reason: 'already-running' };
-    const settings = await getSettings();
+    if (scanning || transferInProgress) return { ok: false, reason: 'already-running' };
     const peerId = String((message && message.peerId) || '').trim();
-    const name = String((message && message.name) || '').trim();
-    const dialogUrl = String((message && message.dialogUrl) || `https://vk.com/im/convo/${peerId}`).trim();
+    const fallbackName = String((message && message.name) || '').trim();
     if (!peerId) return { ok: false, reason: 'peer-id-missing' };
-    const sourceFolder = String((message && message.sourceFolder) || settings.sourceFolder).trim() || DEFAULT_SOURCE_FOLDER;
-    const rejectedFolder = String((message && message.rejectedFolder) || settings.rejectedFolder).trim() || DEFAULT_REJECTED_FOLDER;
-
-    await setScanState({
-      active: true,
-      message: `Переанализ: открываю папку «${sourceFolder}»`,
-      currentPeerId: peerId,
-      currentName: name || `Диалог ${peerId}`,
-      error: null,
-      startedAt: Date.now(),
-      finishedAt: null
-    });
-    scanning = true;
-    stopRequested = false;
+    transferInProgress = true;
     try {
+      const settings = await getSettings();
+      const dialogUrl = String((message && message.dialogUrl) || `https://vk.com/im/convo/${peerId}`).trim();
+      // Ожидаемое имя клиента: из карточки CRM (message), иначе из chrome.storage.local.
+      let name = fallbackName;
+      if (!name) {
+        const clients = await getClients();
+        const storedClient = clients.find((client) => client && String(client.peerId || '').trim() === peerId);
+        if (storedClient) name = String(storedClient.name || '').trim();
+      }
+      const sourceFolder = String((message && message.sourceFolder) || settings.sourceFolder).trim() || DEFAULT_SOURCE_FOLDER;
+      const rejectedFolder = String((message && message.rejectedFolder) || settings.rejectedFolder).trim() || DEFAULT_REJECTED_FOLDER;
+
+      await setScanState({
+        active: true,
+        message: `Переанализ: открываю папку «${sourceFolder}»`,
+        currentPeerId: peerId,
+        currentName: name || `Диалог ${peerId}`,
+        error: null,
+        startedAt: Date.now(),
+        finishedAt: null
+      });
+      scanning = true;
+      stopRequested = false;
+
       // Этап 1: переходим на вкладку исходной папки через simulateRealClick + пауза 800 мс.
       await switchToFolderTab(sourceFolder);
+      await pause(400);
 
-      // Этап 2: ищем диалог прокруткой списка по точному peerId (без строки поиска ВК).
-      const foundElement = await findDialogByPeerIdScroll(peerId, { step: 250, pauseMs: 450, maxScrolls: 1000 });
-      let listItem = findExactPeerDialogElement(peerId) || foundElement;
+      // Этап 2: быстрая прокрутка списка сверху вниз (шаг 600 px, пауза 200 мс) по [data-peer-id="${peerId}"].
+      let listItem = findExactPeerDialogElement(peerId);
+      if (!listItem) {
+        listItem = await findDialogByPeerIdScroll(peerId, { step: 600, pauseMs: 200, maxScrolls: 200 });
+      }
       if (listItem && listItem.isConnected) {
         try {
           listItem.scrollIntoView({ block: 'center' });
@@ -2219,24 +2285,48 @@
           // пропускаем
         }
         await pause(200);
-        listItem = findExactPeerDialogElement(peerId);
+        listItem = findExactPeerDialogElement(peerId) || listItem;
       }
       if (!listItem || !listItem.isConnected) {
         await setScanState({
           active: false,
-          message: `Диалог не найден в папке «${sourceFolder}»`,
+          message: `Диалог «${name || peerId}» не найден в папке «${sourceFolder}»`,
           currentPeerId: null,
           currentName: null,
           error: 'dialog-not-found',
           finishedAt: Date.now()
         });
-        return { ok: false, reason: 'dialog-not-found' };
+        return { ok: false, reason: 'dialog-not-found', message: `Диалог не найден в папке «${sourceFolder}»` };
       }
 
+      // Этап 3: открываем конкретный диалог через simulateRealClick и сверяем фактическое имя в шапке.
+      const verification = await openAndVerifyDialog(listItem, { peerId, name });
+      if (!verification.ok) {
+        const reasonMessage = `Не удалось подтвердить собеседника «${name || peerId}»: имя в открытом диалоге не совпало или недоступно`;
+        console.warn('[CRM Messenger] Переанализ отменён — идентификация не пройдена:', name || peerId, verification.reason, verification.headerName);
+        await setScanState({
+          active: false,
+          message: reasonMessage,
+          currentPeerId: null,
+          currentName: null,
+          error: verification.reason || 'identification-failed',
+          finishedAt: Date.now()
+        });
+        return { ok: false, reason: verification.reason || 'identification-failed', message: reasonMessage };
+      }
+
+      // Ждём появления ленты сообщений открытого и проверенного диалога.
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        if (findHistoryContainer()) break;
+        await pause(300);
+      }
+      await pause(500);
+
       const parsed = parseDialogItem(listItem) || {};
+      const rawHeaderName = getPeerNameFromHeader();
       const item = {
         peerId,
-        name: name || parsed.name || `Диалог ${peerId}`,
+        name: rawHeaderName || name || parsed.name || `Диалог ${peerId}`,
         url: parsed.url || dialogUrl || `https://vk.com/im/convo/${peerId}`,
         element: listItem,
         link: parsed.link || listItem
@@ -2248,13 +2338,13 @@
         currentName: item.name
       });
 
-      // Этап 3: открытие диалога (openDialog → simulateRealClick + пауза 800 мс)
-      // и принудительный ИИ-переанализ только этого клиента. skipOpen не используется.
+      // Этап 4: диалог уже открыт и проверен — принудительный ИИ-переанализ именно этого клиента (skipOpen).
       const result = await processDialog(item, {
         sourceFolder,
         rejectedFolder,
         autoMove: false,
-        force: true
+        force: true,
+        skipOpen: true
       });
       await setScanState({
         active: false,
@@ -2270,7 +2360,7 @@
         client: (result && result.client) || null
       };
     } catch (error) {
-      console.error('[CRM Messenger] Ошибка переанализа диалога:', name || peerId, error);
+      console.error('[CRM Messenger] Ошибка переанализа диалога:', fallbackName || peerId, error);
       await setScanState({
         active: false,
         message: 'Ошибка переанализа диалога',
@@ -2280,47 +2370,85 @@
       return { ok: false, reason: (error && error.message) || 'error' };
     } finally {
       scanning = false;
+      transferInProgress = false;
     }
   }
 
+  // Этап А: очередь клиентов-отказов из chrome.storage.local (peerId, точное имя, статус, folderMoved).
+  // Уже перенесённые (folderMoved === true) пропускаются. Поиск ВКонтакте не используется.
+  async function buildRejectedMoveQueue(message) {
+    const storedClients = await getClients();
+    const requested = Array.isArray(message && message.clients) ? message.clients : [];
+    const source = requested.length > 0
+      ? requested.map((client) => {
+        const peerId = String((client && client.peerId) || '').trim();
+        const stored = peerId
+          ? storedClients.find((item) => item && String(item.peerId || '').trim() === peerId)
+          : null;
+        return stored || client;
+      })
+      : storedClients.filter((client) => client && String(client.status || '').trim() === 'rejected');
+
+    const queue = [];
+    const seenKeys = new Set();
+    source.forEach((client) => {
+      if (!client) return;
+      const peerId = String(client.peerId || '').trim();
+      const name = String(client.name || '').trim();
+      if (!peerId && !name) return;
+      if (client.folderMoved === true) return; // уже перенесён — пропускаем
+      if (!peerId && String(client.status || '').trim() !== 'rejected') return;
+      const key = peerId || `name:${normalizeName(name)}`;
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      queue.push({ peerId, name, dialogPeerId: peerId, stageOneDone: false, identified: false, moved: false });
+    });
+    const nameCounts = new Map();
+    queue.forEach((entry) => {
+      const normalized = normalizeName(entry.name);
+      if (!normalized) return;
+      nameCounts.set(normalized, (nameCounts.get(normalized) || 0) + 1);
+    });
+    queue.forEach((entry) => {
+      const normalized = normalizeName(entry.name);
+      // Клиент без peerId с неуникальным именем — идентификация неоднозначна, ничего не переносим.
+      entry.ambiguousName = !entry.peerId && Boolean(normalized) && (nameCounts.get(normalized) || 0) > 1;
+    });
+    return queue;
+  }
+
   // Массовый перенос всех отказавшихся клиентов (кнопка «Перенести отказавшихся»):
-  // 1) переходим в исходную папку (по умолчанию «Фриланс») и прокруткой по точному peerId убираем
-  //    клиентов через «Убрать из папки» (только принадлежность к папке, не сам диалог);
-  // 2) переключаемся на «Все» и прокруткой добавляем каждого в папку отказавшихся (folderMoved = true).
+  // Этап Б/В: вкладка «Фриланс» → прокрутка (шаг 600 px, пауза 200 мс) → открытие диалога →
+  //   сверка peerId и имени в шапке → только после подтверждения «Убрать из папки» с проверкой исчезновения;
+  // Этап Г: вкладка «Все» → поиск по peerId, повторная сверка имени → «Добавить в папку» → folderMoved = true.
   // Поисковая строка ВКонтакте не используется.
   async function moveRejectedClientsBulk(message) {
-    if (scanning) return { ok: false, reason: 'already-running', total: 0, moved: 0, failed: 0 };
-    const settings = await getSettings();
-    const sourceFolder = String((message && message.sourceFolder) || settings.sourceFolder).trim() || DEFAULT_SOURCE_FOLDER;
-    const rejectedFolder = String((message && message.rejectedFolder) || settings.rejectedFolder).trim() || DEFAULT_REJECTED_FOLDER;
-    const rawClients = Array.isArray(message && message.clients) ? message.clients : [];
-    const seenPeerIds = new Set();
-    const list = rawClients
-      .map((client) => ({
-        peerId: String((client && client.peerId) || '').trim(),
-        name: String((client && client.name) || '').trim()
-      }))
-      .filter((client) => {
-        if (!client.peerId || seenPeerIds.has(client.peerId)) return false;
-        seenPeerIds.add(client.peerId);
-        return true;
-      });
-    if (list.length === 0) {
-      return { ok: true, total: 0, moved: 0, failed: 0, removedFromSource: 0 };
+    if (scanning || transferInProgress) {
+      return { ok: false, reason: 'already-running', total: 0, moved: 0, failed: 0, unidentified: 0, removedFromSource: 0, remaining: 0 };
     }
-
-    scanning = true;
-    stopRequested = false;
+    transferInProgress = true;
+    let queue = [];
     try {
+      const settings = await getSettings();
+      const sourceFolder = String((message && message.sourceFolder) || settings.sourceFolder).trim() || DEFAULT_SOURCE_FOLDER;
+      const rejectedFolder = String((message && message.rejectedFolder) || settings.rejectedFolder).trim() || DEFAULT_REJECTED_FOLDER;
+      queue = await buildRejectedMoveQueue(message);
+      if (queue.length === 0) {
+        transferInProgress = false;
+        return { ok: true, total: 0, moved: 0, failed: 0, unidentified: 0, removedFromSource: 0, remaining: 0 };
+      }
+
+      scanning = true;
+      stopRequested = false;
       await setScanState({
         active: true,
-        total: list.length,
+        total: queue.length,
         processed: 0,
         analyzed: 0,
         skipped: 0,
         currentPeerId: null,
         currentName: null,
-        message: `Переношу отказавшихся в папку «${rejectedFolder}»: 0/${list.length}`,
+        message: `Перенос отказавшихся в «${rejectedFolder}»: всего ${queue.length}, перенесено 0, не идентифицировано 0, осталось ${queue.length}`,
         sourceFolder,
         rejectedFolder,
         error: null,
@@ -2328,15 +2456,24 @@
         finishedAt: null
       });
 
-      // Этап 1: исходная папка + прокрутка списка шагами 250 px (пауза 450 мс).
-      // Убираем только принадлежность диалога к папке; диалог и запись CRM не удаляются.
+      // Этап Б: вкладка «Фриланс» + прокрутка левого списка сверху вниз шагами 600 px (пауза 200 мс).
+      // Нельзя переносить диалог только по позиции в списке — перед действием диалог открывается
+      // и сверяется фактическое имя собеседника в шапке.
       let removedFromSource = 0;
-      const attemptedRemoval = new Set();
-      let folderMenuUnavailable = false;
       const switchedToSource = await switchToFolderTab(sourceFolder);
       if (!switchedToSource) {
         console.warn('[CRM Messenger] Вкладка исходной папки не найдена:', sourceFolder);
+        await setScanState({
+          active: false,
+          currentPeerId: null,
+          currentName: null,
+          message: `Вкладка «${sourceFolder}» не найдена — перенос остановлен, ничего не изменено`,
+          error: 'source-folder-tab-not-found',
+          finishedAt: Date.now()
+        });
+        return { ok: false, reason: 'source-folder-tab-not-found', total: queue.length, moved: 0, failed: queue.length, unidentified: 0, removedFromSource: 0, remaining: queue.length };
       }
+      await pause(400);
 
       let scrollContainer = findDialogScrollContainer();
       if (scrollContainer) {
@@ -2347,29 +2484,56 @@
           // пропускаем
         }
       }
-      await pause(500);
-      let stagnantRemoval = 0;
-      const removalStep = 250;
-      const removalPauseMs = 450;
-      const maxRemovalScrolls = 1000;
+      await pause(600);
+      let stagnant = 0;
+      const scanStep = 600;
+      const scanPauseMs = 200;
+      const maxScanScrolls = 200;
+      const attemptedDialogIds = new Set();
+      const pendingEntries = () => queue.filter((entry) => !entry.stageOneDone && !entry.ambiguousName);
 
-      for (let scrollIndex = 0; scrollIndex <= maxRemovalScrolls; scrollIndex += 1) {
-        if (stopRequested || folderMenuUnavailable) break;
-        const visibleClients = list.filter((client) => !attemptedRemoval.has(client.peerId)
-          && Boolean(findExactPeerDialogElement(client.peerId)));
-        for (const client of visibleClients) {
-          if (stopRequested || folderMenuUnavailable) break;
-          if (attemptedRemoval.has(client.peerId)) continue;
-          attemptedRemoval.add(client.peerId);
-          await setScanState({
-            currentPeerId: client.peerId,
-            currentName: client.name,
-            message: `Убираю из «${sourceFolder}»: ${client.name || client.peerId}`
+      for (let scrollIndex = 0; scrollIndex <= maxScanScrolls; scrollIndex += 1) {
+        if (stopRequested) break;
+        if (pendingEntries().length === 0) break;
+        const visibleItems = getVisiblePeerListItems();
+        let listChanged = false;
+        for (const rawItem of visibleItems) {
+          if (stopRequested) break;
+          if (!rawItem || !rawItem.isConnected) continue;
+          const itemPeerId = String(rawItem.getAttribute('data-peer-id') || '').trim();
+          if (!itemPeerId || attemptedDialogIds.has(itemPeerId)) continue;
+          const visibleName = normalizeName(extractDialogName(rawItem));
+          const candidate = pendingEntries().find((entry) => {
+            if (entry.peerId) return entry.peerId === itemPeerId;
+            return Boolean(visibleName) && visibleName === normalizeName(entry.name);
           });
+          if (!candidate) continue;
+          attemptedDialogIds.add(itemPeerId);
+          await setScanState({
+            processed: queue.filter((entry) => entry.stageOneDone).length,
+            currentPeerId: candidate.peerId || itemPeerId,
+            currentName: candidate.name,
+            message: `Проверяю диалог в «${sourceFolder}»: ${candidate.name || itemPeerId}`
+          });
+          // Актуальный элемент после прокрутки: старые DOM-элементы могли перерисоваться.
+          const freshItem = findExactPeerDialogElement(itemPeerId) || (rawItem.isConnected ? rawItem : null);
+          if (!freshItem) continue;
+          // Обязательное открытие диалога и проверка фактического имени собеседника в шапке.
+          const verification = await openAndVerifyDialog(freshItem, { peerId: candidate.peerId || '', name: candidate.name });
+          if (!verification.ok) {
+            // Неоднозначная идентификация — ничего не переносим, идём дальше.
+            console.warn('[CRM Messenger] Идентификация не пройдена, диалог не переношу:', candidate.name || itemPeerId, verification.reason, verification.headerName);
+            continue;
+          }
+          const dialogPeerId = String(verification.peerId || itemPeerId).trim();
+          candidate.dialogPeerId = dialogPeerId;
+          candidate.identified = true;
+
+          // Этап В: удаление из папки «Фриланс» только после успешной идентификации.
           let status = 'failed';
           try {
             const outcome = await withCrmTimeout(
-              removeVisibleDialogFromSource(client.peerId, client.name),
+              removeVisibleDialogFromSource(dialogPeerId, candidate.name),
               STAGE2_CLIENT_TIMEOUT_MS
             );
             if (outcome && !outcome.timedOut && !outcome.error) {
@@ -2378,47 +2542,90 @@
               closeContextMenu();
             }
           } catch (error) {
-            console.warn('[CRM Messenger] Ошибка этапа 1 переноса:', client.name || client.peerId, error);
+            console.warn('[CRM Messenger] Ошибка удаления из папки:', candidate.name || dialogPeerId, error);
             closeContextMenu();
           }
-          if (status === 'removed') removedFromSource += 1;
-          if (status === 'no-folder-menu') {
-            // Мы не во вкладке папки (например, «Все») — пункта «Убрать из папки» нет, этап 1 не нужен.
-            folderMenuUnavailable = true;
-            break;
+          closeContextMenu();
+          if (status === 'removed') {
+            removedFromSource += 1;
+            candidate.stageOneDone = true;
+            listChanged = true;
+            // Сохраняем прогресс после каждого подтверждённого удаления из папки.
+            if (candidate.peerId) {
+              await upsertClient({
+                peerId: candidate.peerId,
+                folderMoved: false,
+                folderMovedAt: null,
+                folderMoveReason: 'removed-from-source-awaiting-rejected'
+              });
+            }
+            console.log('[CRM Messenger] Этап В: убран из папки:', candidate.name || dialogPeerId);
+          } else {
+            console.warn('[CRM Messenger] VK не подтвердил удаление из папки:', candidate.name || dialogPeerId, status);
           }
-          await pause(250);
+          await pause(350);
         }
-        if (stopRequested || folderMenuUnavailable) break;
-        if (attemptedRemoval.size >= list.length) break;
+
+        if (stopRequested) break;
+        if (pendingEntries().length === 0) break;
+        // После удаления позиции в списке изменились — читаем актуальный список без прокрутки.
+        if (listChanged) {
+          await pause(400);
+          continue;
+        }
         scrollContainer = scrollContainer && scrollContainer.isConnected ? scrollContainer : findDialogScrollContainer();
         if (!scrollContainer) break;
-        const scrolled = scrollDialogContainerBy(scrollContainer, removalStep);
-        await pause(removalPauseMs);
+        const scrolled = scrollDialogContainerBy(scrollContainer, scanStep);
+        await pause(scanPauseMs);
         if (!scrolled) {
-          stagnantRemoval += 1;
-          if (stagnantRemoval >= 4) break;
+          stagnant += 1;
+          if (stagnant >= 3) break;
         } else {
-          stagnantRemoval = 0;
+          stagnant = 0;
         }
       }
 
-      // Этап 2: вкладка «Все» + прокрутка общего списка (250 px, 450 мс, без лимита 30 прокруток).
-      const summary = await movePendingDialogsToRejected(list, rejectedFolder);
+      // Этап Г: вкладка «Все» — поиск по peerId, повторная сверка имени в шапке,
+      // добавление в папку отказавшихся с подтверждением aria-checked="true".
+      const stageTwoQueue = queue
+        .filter((entry) => Boolean(entry.dialogPeerId || entry.peerId))
+        .map((entry) => ({
+          peerId: entry.peerId,
+          dialogPeerId: entry.dialogPeerId || entry.peerId,
+          name: entry.name
+        }));
+      const summary = await movePendingDialogsToRejected(stageTwoQueue, rejectedFolder);
+      // Успешно перенесённые — только те, кто не остался в очереди после этапа Г.
+      const failedIds = new Set((Array.isArray(pendingMoveToRejected) ? pendingMoveToRejected : [])
+        .map((item) => String((item && (item.dialogPeerId || item.peerId)) || '').trim())
+        .filter(Boolean));
+      queue.forEach((entry) => {
+        const id = String(entry.dialogPeerId || entry.peerId || '').trim();
+        if (id && !failedIds.has(id)) entry.moved = true;
+      });
+
+      const moved = summary.moved || 0;
+      const remaining = Math.max(0, queue.length - moved);
+      const unidentified = queue.filter((entry) => !entry.moved && (!entry.identified || entry.ambiguousName)).length;
       const result = {
         ok: true,
-        total: list.length,
+        total: queue.length,
         removedFromSource,
-        moved: summary.moved || 0,
-        failed: summary.failed || 0,
+        moved,
+        failed: remaining,
+        unidentified,
+        remaining,
         timedOut: summary.timedOut || 0
       };
       await setScanState({
         active: false,
-        total: list.length,
+        total: result.total,
+        processed: result.total - result.remaining,
+        analyzed: result.moved,
+        skipped: result.unidentified,
         currentPeerId: null,
         currentName: null,
-        message: `Готово: перенесено ${result.moved} из ${result.total}${result.removedFromSource ? `, убрано из «${sourceFolder}»: ${result.removedFromSource}` : ''}${result.failed ? `, не удалось ${result.failed}` : ''}`,
+        message: `Готово: всего ${result.total}, перенесено ${result.moved}, не идентифицировано ${result.unidentified}, осталось ${result.remaining}${removedFromSource ? ` (убрано из «${sourceFolder}»: ${removedFromSource})` : ''}`,
         finishedAt: Date.now()
       });
       console.log('[CRM Messenger] Массовый перенос отказавшихся:', result);
@@ -2431,9 +2638,10 @@
         error: (error && error.message) || String(error),
         finishedAt: Date.now()
       });
-      return { ok: false, reason: (error && error.message) || String(error), total: list.length, moved: 0, failed: list.length, removedFromSource: 0 };
+      return { ok: false, reason: (error && error.message) || String(error), total: queue.length, moved: 0, failed: queue.length, unidentified: 0, removedFromSource: 0, remaining: queue.length };
     } finally {
       scanning = false;
+      transferInProgress = false;
     }
   }
 
@@ -2480,8 +2688,8 @@
     }
 
     if (message.action === 'CRM_MOVE_REJECTED_BULK') {
-      if (scanning) {
-        sendResponse({ ok: false, reason: 'already-running', total: 0, moved: 0, failed: 0 });
+      if (scanning || transferInProgress) {
+        sendResponse({ ok: false, reason: 'already-running', total: 0, moved: 0, failed: 0, unidentified: 0, removedFromSource: 0, remaining: 0 });
         return false;
       }
       moveRejectedClientsBulk(message).catch((error) => {

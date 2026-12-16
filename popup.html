@@ -140,9 +140,32 @@
     .database-actions { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 10px; }
     .database-actions button { width: 100%; padding: 8px 6px; font-size: 11px; line-height: 1.2; }
     .empty { padding: 14px 8px; color: #73777d; text-align: center; font-size: 12px; }
+    .update-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin: 0 0 12px;
+      padding: 8px 10px;
+      border: 1px solid #f0b429;
+      border-radius: 8px;
+      background: #fff3cd;
+      color: #7a4b00;
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 1.3;
+    }
+    .update-banner[hidden] { display: none; }
+    .update-banner a { color: #a15c00; font-weight: 700; text-decoration: underline; white-space: nowrap; }
+    .update-banner a:hover { text-decoration: none; }
   </style>
 </head>
 <body>
+  <div id="updateBanner" class="update-banner" role="alert" hidden>
+    <span id="updateBannerText">Доступна новая версия расширения</span>
+    <a id="updateBannerLink" href="https://github.com/maksvchanel1-tech/yandex-vk-parser/archive/refs/heads/main.zip" target="_blank" rel="noopener noreferrer">Скачать обновление</a>
+  </div>
+
   <h1>Парсер Яндекс Карт</h1>
 
   <label for="city">Город</label>

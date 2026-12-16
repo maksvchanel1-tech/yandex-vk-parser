@@ -689,4 +689,164 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   }
 });
 
+// ===== Проверка обновлений расширения по последнему коммиту GitHub =====
+const UPDATE_REPO = 'maksvchanel1-tech/yandex-vk-parser';
+const UPDATE_CACHE_TTL_MS = 10 * 60 * 1000;
+const UPDATE_FETCH_TIMEOUT_MS = 3000;
+const UPDATE_API_LATEST_URL = `https://api.github.com/repos/${UPDATE_REPO}/commits/main`;
+const UPDATE_API_COMPARE_URL = `https://api.github.com/repos/${UPDATE_REPO}/compare/`;
+const UPDATE_ARCHIVE_URL = `https://github.com/${UPDATE_REPO}/archive/refs/heads/main.zip`;
+
+function fetchJsonWithTimeout(url, timeoutMs) {
+  return new Promise((resolve) => {
+    const controller = new AbortController();
+    let finished = false;
+    const finish = (value) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timeoutId);
+      resolve(value);
+    };
+    const timeoutId = setTimeout(() => {
+      try {
+        controller.abort();
+      } catch (error) {
+        // запрос уже завершён
+      }
+      finish(null);
+    }, timeoutMs);
+
+    fetch(url, {
+      signal: controller.signal,
+      cache: 'no-store',
+      headers: { Accept: 'application/vnd.github+json' }
+    })
+      .then((response) => (response.ok ? response.json().catch(() => null) : null))
+      .then((data) => finish(data || null))
+      .catch(() => finish(null));
+  });
+}
+
+function readLocalVersion() {
+  return Promise.resolve()
+    .then(() => fetch(chrome.runtime.getURL('version.json'), { cache: 'no-store' }))
+    .then((response) => (response.ok ? response.json() : null))
+    .then((data) => {
+      if (!data || typeof data !== 'object') return null;
+      const commit = typeof data.commit === 'string' ? data.commit.trim() : '';
+      const sha = typeof data.sha === 'string' ? data.sha.trim() : '';
+      if (!commit && !sha) return null;
+      return { commit: commit || sha.slice(0, 7), sha: sha || commit };
+    })
+    .catch(() => null);
+}
+
+function getUpdateCache() {
+  return new Promise((resolve) => {
+    chrome.storage.local.get({ updateCheck: null }, (result) => {
+      const cache = result && result.updateCheck && typeof result.updateCheck === 'object' ? result.updateCheck : null;
+      resolve(cache);
+    });
+  });
+}
+
+function saveUpdateCache(cache) {
+  return new Promise((resolve) => {
+    chrome.storage.local.set({ updateCheck: cache }, () => {
+      void chrome.runtime.lastError;
+      resolve();
+    });
+  });
+}
+
+function applyUpdateBanner(cache) {
+  const banner = document.getElementById('updateBanner');
+  const textElement = document.getElementById('updateBannerText');
+  const linkElement = document.getElementById('updateBannerLink');
+  if (!banner || !textElement || !linkElement) return;
+
+  if (!cache || cache.hasUpdate !== true) {
+    banner.hidden = true;
+    return;
+  }
+
+  const remoteSha = typeof cache.remoteSha === 'string' ? cache.remoteSha : '';
+  const shortSha = remoteSha.slice(0, 7);
+  textElement.textContent = shortSha
+    ? `Доступна новая версия расширения (коммит ${shortSha})`
+    : 'Доступна новая версия расширения';
+  linkElement.href = remoteSha ? `https://github.com/${UPDATE_REPO}/archive/${remoteSha}.zip` : UPDATE_ARCHIVE_URL;
+  banner.hidden = false;
+}
+
+// true — на GitHub есть коммиты, которых нет локально; false — локальная версия актуальна;
+// null — проверить не удалось (нет сети, лимит GitHub API и т.п.).
+function isLocalBehindRemote(localRef, remoteSha) {
+  const url = `${UPDATE_API_COMPARE_URL}${encodeURIComponent(localRef)}...${encodeURIComponent(remoteSha)}`;
+  return fetchJsonWithTimeout(url, UPDATE_FETCH_TIMEOUT_MS).then((data) => {
+    if (!data || typeof data.status !== 'string') return null;
+    if (data.status === 'identical' || data.status === 'behind') return false;
+    if (data.status === 'ahead') {
+      // Удалённый «впереди» только за счёт автообновления version.json — это не обновление расширения.
+      const files = Array.isArray(data.files) ? data.files : [];
+      if (files.length > 0 && files.every((file) => file && file.filename === 'version.json')) return false;
+      return true;
+    }
+    if (data.status === 'diverged') return true;
+    return null;
+  });
+}
+
+async function checkForExtensionUpdate() {
+  try {
+    const localVersion = await readLocalVersion();
+    if (!localVersion) return;
+
+    const cached = await getUpdateCache();
+    const now = Date.now();
+    const cacheAge = cached ? now - Number(cached.checkedAt || 0) : -1;
+    const cacheFresh = Boolean(cached)
+      && cached.localCommit === localVersion.commit
+      && cacheAge >= 0
+      && cacheAge < UPDATE_CACHE_TTL_MS;
+
+    if (cacheFresh) {
+      applyUpdateBanner(cached);
+      return;
+    }
+
+    const latestCommit = await fetchJsonWithTimeout(UPDATE_API_LATEST_URL, UPDATE_FETCH_TIMEOUT_MS);
+    const remoteSha = latestCommit && typeof latestCommit.sha === 'string' ? latestCommit.sha : '';
+    if (!remoteSha) {
+      // Нет интернета или лимит GitHub API — молча оставляем прошлое состояние (если оно было).
+      if (cached) applyUpdateBanner(cached);
+      return;
+    }
+
+    const localShort = localVersion.commit || '';
+    const localSha = localVersion.sha || localShort;
+    const matchesDirectly = remoteSha.startsWith(localShort)
+      || Boolean(localSha) && remoteSha.startsWith(localSha)
+      || Boolean(localShort) && localShort.startsWith(remoteSha.slice(0, localShort.length));
+
+    let hasUpdate = false;
+    if (!matchesDirectly) {
+      const behind = await isLocalBehindRemote(localSha || localShort, remoteSha);
+      hasUpdate = behind === null ? true : behind;
+    }
+
+    const cache = {
+      checkedAt: now,
+      localCommit: localVersion.commit,
+      remoteSha,
+      hasUpdate
+    };
+    await saveUpdateCache(cache);
+    applyUpdateBanner(cache);
+  } catch (error) {
+    console.warn('Не удалось проверить обновления расширения', error);
+  }
+}
+
 renderLeads();
+checkForExtensionUpdate();

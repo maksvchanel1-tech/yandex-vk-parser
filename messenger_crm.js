@@ -722,6 +722,63 @@
     return null;
   }
 
+  // Координаты центра элемента для имитации реального клика.
+  function getElementCenter(element) {
+    if (!element || typeof element.getBoundingClientRect !== 'function') {
+      return { clientX: 0, clientY: 0 };
+    }
+    const rect = element.getBoundingClientRect();
+    return {
+      clientX: Math.round(rect.left + rect.width / 2),
+      clientY: Math.round(rect.top + rect.height / 2)
+    };
+  }
+
+  // Имитация реального клика пользователя: React-меню ВК игнорирует одиночный .click(),
+  // поэтому отправляем полную последовательность pointer/mouse-событий в центр элемента:
+  // pointerdown → mousedown → pointerup → mouseup → click.
+  function simulateRealClick(element) {
+    if (!element) return false;
+    const { clientX, clientY } = getElementCenter(element);
+    const eventInit = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      button: 0,
+      buttons: 1,
+      clientX,
+      clientY
+    };
+    const pointerInit = {
+      ...eventInit,
+      pointerId: 1,
+      pointerType: 'mouse',
+      isPrimary: true
+    };
+    const createPointerEvent = (type) => {
+      if (typeof PointerEvent === 'function') return new PointerEvent(type, pointerInit);
+      return new MouseEvent(type, eventInit);
+    };
+    const sequence = [
+      () => createPointerEvent('pointerdown'),
+      () => new MouseEvent('mousedown', eventInit),
+      () => createPointerEvent('pointerup'),
+      () => new MouseEvent('mouseup', eventInit),
+      () => new MouseEvent('click', eventInit)
+    ];
+    let dispatched = false;
+    sequence.forEach((createEvent) => {
+      try {
+        element.dispatchEvent(createEvent());
+        dispatched = true;
+      } catch (error) {
+        // если конкретное событие не поддерживается — пропускаем его
+      }
+    });
+    return dispatched;
+  }
+
   // Поиск видимого пункта меню (role="menuitem") по точному aria-label или тексту.
   function findMenuItemByLabel(label) {
     const target = String(label || '').trim().toLowerCase();
@@ -729,6 +786,13 @@
     const direct = Array.from(document.querySelectorAll('button[role="menuitem"][aria-label]'))
       .find((element) => isVisible(element) && (element.getAttribute('aria-label') || '').trim().toLowerCase() === target);
     if (direct) return direct;
+    // Пункт меню с заголовком во внутреннем span: <span class="ActionsMenuAction__title">Убрать из папки</span>.
+    const titled = Array.from(document.querySelectorAll('.ActionsMenuAction__title, button[role="menuitem"] span'))
+      .find((titleElement) => isVisible(titleElement) && textOf(titleElement).toLowerCase() === target);
+    if (titled) {
+      const menuButton = titled.closest('button[role="menuitem"], [role="menuitem"], button');
+      if (menuButton) return menuButton;
+    }
     return Array.from(document.querySelectorAll('button[role="menuitem"], [role="menuitem"]'))
       .find((element) => isVisible(element) && textOf(element).toLowerCase() === target) || null;
   }
@@ -782,7 +846,7 @@
       return false;
     }
     try {
-      removeItem.click();
+      simulateRealClick(removeItem);
     } catch (error) {
       closeContextMenu();
       return false;
@@ -936,7 +1000,7 @@
       if (!box) return false;
       if (box.getAttribute('aria-checked') === 'true') return true;
       try {
-        box.click();
+        simulateRealClick(box);
       } catch (error) {
         return false;
       }
@@ -960,7 +1024,7 @@
       return false;
     }
     try {
-      addItem.click();
+      simulateRealClick(addItem);
     } catch (error) {
       closeContextMenu();
       return false;
@@ -1012,7 +1076,7 @@
         return false;
       }
       try {
-        addItem.click();
+        simulateRealClick(addItem);
       } catch (error) {
         closeContextMenu();
         return false;
@@ -1143,7 +1207,7 @@
     const menuItem = findAddToFolderMenuItem();
     if (!menuItem) return false;
     try {
-      menuItem.click();
+      simulateRealClick(menuItem);
     } catch (error) {
       return false;
     }
@@ -1162,7 +1226,7 @@
       const isChecked = box.getAttribute('aria-checked') === 'true';
       if (isChecked === desiredChecked) return true;
       try {
-        box.click();
+        simulateRealClick(box);
       } catch (error) {
         return false;
       }
@@ -1208,7 +1272,7 @@
     if (removeItem) {
       // ЭТАП 1: убираем диалог из текущей папки.
       try {
-        removeItem.click();
+        simulateRealClick(removeItem);
       } catch (error) {
         closeContextMenu();
         return { moved: false, addedToRejected: false, removedFromSource: false, reason: 'remove-from-folder-failed' };
@@ -1237,7 +1301,7 @@
       return { moved: false, addedToRejected: false, removedFromSource: false, reason: 'menu-not-found' };
     }
     try {
-      addItem.click();
+      simulateRealClick(addItem);
     } catch (error) {
       closeContextMenu();
       return { moved: false, addedToRejected: false, removedFromSource: false, reason: 'folder-list-not-found' };
@@ -1292,7 +1356,8 @@
   }
 
   async function processDialog(item, context) {
-    const opened = await openDialog(item);
+    // skipOpen = true: диалог уже открыт (переанализ по прямой ссылке /im/convo/<peerId>).
+    const opened = context && context.skipOpen === true ? true : await openDialog(item);
     if (!opened) {
       console.warn('[CRM Messenger] Не удалось открыть диалог:', item.name);
       return { skipped: true, reason: 'open-failed' };
@@ -1518,6 +1583,230 @@
     }
     return result;
   }
+  // Диалог уже открыт в текущей вкладке (URL вида /im/convo/<peerId>).
+  function isDialogOpenForPeer(peerId) {
+    const id = String(peerId || '').trim();
+    if (!id) return false;
+    const url = String(location.href || '');
+    const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`/im/convo/${escaped}(?:[/?#]|$)`).test(url);
+  }
+
+  // Убирает видимый в списке диалог из текущей папки через пункт «Убрать из папки» (simulateRealClick).
+  // Во вкладке «Все» этого пункта нет — возвращает 'no-folder-menu' (значит, этап 1 не нужен).
+  async function tryRemoveVisibleDialogFromFolder(peerId, name) {
+    const listItem = findDialogListItem(peerId);
+    if (!listItem) return 'not-found';
+    try {
+      listItem.scrollIntoView({ block: 'center' });
+    } catch (error) {
+      // пропускаем
+    }
+    const menuOpened = await openMenuForListItem(listItem);
+    if (!menuOpened) return 'menu-not-found';
+    const removeItem = findMenuItemByLabel('Убрать из папки');
+    if (!removeItem) {
+      closeContextMenu();
+      return 'no-folder-menu';
+    }
+    try {
+      simulateRealClick(removeItem);
+    } catch (error) {
+      closeContextMenu();
+      return 'remove-failed';
+    }
+    await pause(500);
+    console.log('[CRM Messenger] Убран из текущей папки перед переносом:', name || peerId);
+    return 'removed';
+  }
+
+  // Одиночный переанализ клиента (кнопка ↻ на карточке): открывает диалог, заново собирает
+  // историю и запускает ИИ-анализ только для этого peerId.
+  async function reanalyzeClientByPeerId(message) {
+    if (scanning) return { ok: false, reason: 'already-running' };
+    const settings = await getSettings();
+    const peerId = String((message && message.peerId) || '').trim();
+    const name = String((message && message.name) || '').trim();
+    const dialogUrl = String((message && message.dialogUrl) || `https://vk.com/im/convo/${peerId}`).trim();
+    if (!peerId) return { ok: false, reason: 'peer-id-missing' };
+    const sourceFolder = String((message && message.sourceFolder) || settings.sourceFolder).trim() || DEFAULT_SOURCE_FOLDER;
+    const rejectedFolder = String((message && message.rejectedFolder) || settings.rejectedFolder).trim() || DEFAULT_REJECTED_FOLDER;
+
+    let searchUsed = false;
+    let listItem = findDialogListItem(peerId);
+    if (!listItem && name) {
+      const searchInput = findDialogSearchInput();
+      if (searchInput) {
+        setDialogSearchValue(searchInput, name);
+        searchUsed = true;
+        await pause(900);
+        listItem = findDialogItemInSearchResults(peerId, name);
+      }
+    }
+
+    try {
+      let item = collectDialogItems().find((dialog) => dialog.peerId === peerId) || null;
+      if (listItem) {
+        const parsed = parseDialogItem(listItem);
+        item = {
+          peerId,
+          name: (item && item.name) || (parsed && parsed.name) || name || `Диалог ${peerId}`,
+          url: dialogUrl || (parsed && parsed.url) || `https://vk.com/im/convo/${peerId}`,
+          element: listItem,
+          link: (parsed && parsed.link) || (item && item.link) || listItem
+        };
+      }
+      let skipOpen = false;
+      if (!item && isDialogOpenForPeer(peerId)) {
+        // Диалог уже открыт по прямой ссылке /im/convo/<peerId> — открывать заново не нужно.
+        skipOpen = true;
+        item = { peerId, name: name || `Диалог ${peerId}`, url: dialogUrl || location.href, element: null, link: null };
+      }
+      if (!item) return { ok: false, reason: 'dialog-not-found' };
+
+      await setScanState({
+        active: true,
+        message: `Переанализ: ${item.name}`,
+        currentPeerId: peerId,
+        currentName: item.name,
+        error: null,
+        startedAt: Date.now(),
+        finishedAt: null
+      });
+      scanning = true;
+      stopRequested = false;
+      try {
+        if (skipOpen) await pause(1200);
+        const result = await processDialog(item, { sourceFolder, rejectedFolder, autoMove: false, skipOpen });
+        const summary = result && result.skipped
+          ? `Переанализ: ${item.name} — новых входящих нет`
+          : `Переанализ выполнен: ${item.name}`;
+        await setScanState({
+          active: false,
+          message: summary,
+          currentPeerId: null,
+          currentName: null,
+          finishedAt: Date.now()
+        });
+        return {
+          ok: true,
+          skipped: Boolean(result && result.skipped),
+          reason: (result && result.reason) || '',
+          client: (result && result.client) || null
+        };
+      } finally {
+        scanning = false;
+      }
+    } catch (error) {
+      console.error('[CRM Messenger] Ошибка переанализа диалога:', name || peerId, error);
+      await setScanState({
+        active: false,
+        message: 'Ошибка переанализа диалога',
+        error: (error && error.message) || String(error),
+        finishedAt: Date.now()
+      });
+      return { ok: false, reason: (error && error.message) || 'error' };
+    } finally {
+      if (searchUsed) await clearDialogSearch();
+    }
+  }
+
+  // Массовый перенос всех отказавшихся клиентов (кнопка «Перенести отказавшихся»):
+  // 1) если открыта папка (например, «Фриланс») и клиент виден в списке — убираем через «Убрать из папки»;
+  // 2) переключаемся на «Все» и через строку поиска добавляем каждого в папку отказавшихся (folderMoved = true).
+  async function moveRejectedClientsBulk(message) {
+    if (scanning) return { ok: false, reason: 'already-running', total: 0, moved: 0, failed: 0 };
+    const settings = await getSettings();
+    const sourceFolder = String((message && message.sourceFolder) || settings.sourceFolder).trim() || DEFAULT_SOURCE_FOLDER;
+    const rejectedFolder = String((message && message.rejectedFolder) || settings.rejectedFolder).trim() || DEFAULT_REJECTED_FOLDER;
+    const rawClients = Array.isArray(message && message.clients) ? message.clients : [];
+    const list = rawClients
+      .map((client) => ({
+        peerId: String((client && client.peerId) || '').trim(),
+        name: String((client && client.name) || '').trim()
+      }))
+      .filter((client) => Boolean(client.peerId));
+    if (list.length === 0) {
+      return { ok: true, total: 0, moved: 0, failed: 0, removedFromSource: 0 };
+    }
+
+    scanning = true;
+    stopRequested = false;
+    try {
+      await setScanState({
+        active: true,
+        total: list.length,
+        processed: 0,
+        analyzed: 0,
+        skipped: 0,
+        currentPeerId: null,
+        currentName: null,
+        message: `Переношу отказавшихся в папку «${rejectedFolder}»: 0/${list.length}`,
+        sourceFolder,
+        rejectedFolder,
+        error: null,
+        startedAt: Date.now(),
+        finishedAt: null
+      });
+
+      // Этап 1: убираем видимых в текущей папке клиентов через «Убрать из папки».
+      let removedFromSource = 0;
+      for (const client of list) {
+        if (stopRequested) break;
+        if (!findDialogListItem(client.peerId)) continue;
+        try {
+          const outcome = await withCrmTimeout(
+            tryRemoveVisibleDialogFromFolder(client.peerId, client.name),
+            STAGE2_CLIENT_TIMEOUT_MS
+          );
+          const status = outcome && !outcome.timedOut && !outcome.error ? outcome.value : null;
+          if (status === 'removed') {
+            removedFromSource += 1;
+          } else if (status === 'no-folder-menu') {
+            // Мы не во вкладке папки (например, «Все») — пункта «Убрать из папки» нет, этап 1 не нужен.
+            break;
+          }
+        } catch (error) {
+          console.warn('[CRM Messenger] Ошибка этапа 1 переноса:', client.name || client.peerId, error);
+          closeContextMenu();
+        }
+        await pause(250);
+      }
+
+      // Этап 2: вкладка «Все» + поиск по имени → «Добавить в папку» → папка отказавшихся.
+      const summary = await movePendingDialogsToRejected(list, rejectedFolder);
+      const result = {
+        ok: true,
+        total: list.length,
+        removedFromSource,
+        moved: summary.moved || 0,
+        failed: summary.failed || 0,
+        timedOut: summary.timedOut || 0
+      };
+      await setScanState({
+        active: false,
+        total: list.length,
+        currentPeerId: null,
+        currentName: null,
+        message: `Готово: перенесено ${result.moved} из ${result.total}${result.removedFromSource ? `, убрано из «${sourceFolder}»: ${result.removedFromSource}` : ''}${result.failed ? `, не удалось ${result.failed}` : ''}`,
+        finishedAt: Date.now()
+      });
+      console.log('[CRM Messenger] Массовый перенос отказавшихся:', result);
+      return result;
+    } catch (error) {
+      console.error('[CRM Messenger] Ошибка массового переноса отказавшихся:', error);
+      await setScanState({
+        active: false,
+        message: 'Ошибка массового переноса отказавшихся',
+        error: (error && error.message) || String(error),
+        finishedAt: Date.now()
+      });
+      return { ok: false, reason: (error && error.message) || String(error), total: list.length, moved: 0, failed: list.length, removedFromSource: 0 };
+    } finally {
+      scanning = false;
+    }
+  }
+
   // ===== 5. Команды от popup / background =====
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -1551,6 +1840,29 @@
         .then((result) => sendResponse(result))
         .catch((error) => sendResponse({ moved: false, reason: (error && error.message) || 'error' }));
       return true;
+    }
+
+    if (message.action === 'CRM_REANALYZE_CLIENT') {
+      reanalyzeClientByPeerId(message)
+        .then((result) => sendResponse(result))
+        .catch((error) => sendResponse({ ok: false, reason: (error && error.message) || 'error' }));
+      return true;
+    }
+
+    if (message.action === 'CRM_MOVE_REJECTED_BULK') {
+      if (scanning) {
+        sendResponse({ ok: false, reason: 'already-running', total: 0, moved: 0, failed: 0 });
+        return false;
+      }
+      moveRejectedClientsBulk(message).catch((error) => {
+        console.error('[CRM Messenger] Критическая ошибка массового переноса:', error);
+      });
+      sendResponse({
+        ok: true,
+        started: true,
+        total: Array.isArray(message.clients) ? message.clients.length : 0
+      });
+      return false;
     }
 
     return false;

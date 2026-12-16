@@ -1009,6 +1009,21 @@ function updateCrmStats(clients) {
     const count = clients.filter((client) => getCrmClientStatus(client) === status).length;
     crmSetText(`crmStat${status.charAt(0).toUpperCase()}${status.slice(1)}`, count);
   });
+  // Динамический счётчик на кнопке «Перенести отказавшихся».
+  const bulkClients = getCrmClientsForBulkMove(clients);
+  const moveRejectedButton = document.getElementById('crmMoveRejectedBtn');
+  if (moveRejectedButton) {
+    moveRejectedButton.textContent = `Перенести отказавшихся (${bulkClients.length})`;
+  }
+}
+
+// Отказавшиеся для массового переноса: сначала те, кто ещё не перенесён (folderMoved !== true),
+// а если таких нет — все отказавшиеся.
+function getCrmClientsForBulkMove(clients) {
+  const list = Array.isArray(clients) ? clients : [];
+  const rejected = list.filter((client) => client && client.peerId && getCrmClientStatus(client) === 'rejected');
+  const pending = rejected.filter((client) => client.folderMoved !== true);
+  return pending.length > 0 ? pending : rejected;
 }
 
 function buildCrmDetails(client) {
@@ -1108,7 +1123,35 @@ function buildCrmCard(client) {
   scoreBadge.className = `crm-score ${crmScoreClass(score)}`;
   scoreBadge.textContent = `Score: ${score} (${client.category || '—'})`;
   scoreBadge.title = `Источник: ${client.source === 'gemini' ? 'Gemini' : 'локальный анализатор'}, уверенность ${confidencePercent}%`;
-  head.append(name, scoreBadge);
+
+  // Кнопка одиночного переанализа ↻ (сбрасывает кэш подписи сообщений и запускает анализ заново).
+  const reanalyzeButton = document.createElement('button');
+  reanalyzeButton.type = 'button';
+  reanalyzeButton.className = 'crm-reanalyze-btn';
+  reanalyzeButton.textContent = '↻';
+  reanalyzeButton.title = 'Переанализировать диалог';
+  reanalyzeButton.setAttribute('aria-label', 'Переанализировать диалог');
+  reanalyzeButton.addEventListener('click', async (event) => {
+    if (event) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    if (reanalyzeButton.disabled) return;
+    reanalyzeButton.disabled = true;
+    try {
+      await reanalyzeCrmClient(client);
+    } catch (error) {
+      console.warn('Не удалось переанализировать клиента:', error);
+      crmSetText('crmProgress', 'Не удалось переанализировать диалог');
+    } finally {
+      reanalyzeButton.disabled = false;
+    }
+  });
+
+  const headSide = document.createElement('div');
+  headSide.className = 'crm-card-side';
+  headSide.append(scoreBadge, reanalyzeButton);
+  head.append(name, headSide);
 
   const statusBadge = document.createElement('span');
   statusBadge.className = `crm-status ${status}`;
@@ -1324,6 +1367,108 @@ async function manualMoveCrmClient(client) {
   }
 }
 
+async function reanalyzeCrmClient(client) {
+  if (!client || !client.peerId) return;
+  // 1) Сбрасываем кэшированную подпись сообщений, чтобы диалог не пропускался как «без изменений».
+  const state = await crmStorageGet({ [CRM_CLIENTS_KEY]: [] });
+  const clients = Array.isArray(state[CRM_CLIENTS_KEY]) ? state[CRM_CLIENTS_KEY] : [];
+  const index = clients.findIndex((item) => item && item.peerId === client.peerId);
+  if (index >= 0) {
+    clients[index] = { ...clients[index], incomingSignature: null };
+    await crmStorageSet({ [CRM_CLIENTS_KEY]: clients });
+  }
+
+  const settings = await loadCrmSettings();
+  const tab = await findOrOpenMessengerTab();
+  if (!tab || !tab.id) {
+    crmSetText('crmProgress', 'Не удалось открыть вкладку ВК');
+    return;
+  }
+  crmSetText('crmProgress', `Переанализирую «${client.name || client.peerId}»…`);
+  const ready = await ensureMessengerContentScript(tab.id);
+  if (!ready) {
+    crmSetText('crmProgress', 'Откройте vk.com/im и нажмите ↻ ещё раз');
+    return;
+  }
+
+  const dialogUrl = client.dialogUrl || `https://vk.com/im/convo/${client.peerId}`;
+  const command = {
+    action: 'CRM_REANALYZE_CLIENT',
+    peerId: client.peerId,
+    name: client.name || '',
+    dialogUrl,
+    sourceFolder: settings.sourceFolder,
+    rejectedFolder: settings.rejectedFolder
+  };
+  let response = await sendCrmCommand(tab.id, command, 2);
+
+  // Диалог мог не отображаться в текущем списке — открываем его напрямую по ссылке и повторяем анализ.
+  if (response && response.ok === false && response.reason === 'dialog-not-found') {
+    try {
+      await chrome.tabs.update(tab.id, { url: dialogUrl, active: true });
+    } catch (error) {
+      console.warn('Не удалось открыть диалог по ссылке:', error);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 3500));
+    const readyAgain = await ensureMessengerContentScript(tab.id);
+    if (!readyAgain) {
+      crmSetText('crmProgress', 'Не удалось открыть диалог для переанализа');
+      return;
+    }
+    response = await sendCrmCommand(tab.id, command, 3);
+  }
+
+  if (response && response.ok) {
+    const updated = response.client || {};
+    const statusLabel = CRM_STATUS_LABELS[getCrmClientStatus(updated)] || '—';
+    crmSetText('crmProgress', response.skipped
+      ? `Переанализ «${client.name || client.peerId}»: новых входящих нет`
+      : `Переанализ «${client.name || client.peerId}» выполнен · статус: ${statusLabel}`);
+    await renderCrm();
+  } else {
+    const reason = (response && response.reason) || 'не удалось открыть диалог';
+    crmSetText('crmProgress', `Не удалось переанализировать: ${reason}`);
+  }
+}
+
+async function bulkMoveRejectedCrmClients() {
+  const state = await crmStorageGet({ [CRM_CLIENTS_KEY]: [] });
+  const clients = Array.isArray(state[CRM_CLIENTS_KEY]) ? state[CRM_CLIENTS_KEY] : [];
+  const targets = getCrmClientsForBulkMove(clients);
+  if (targets.length === 0) {
+    crmSetText('crmProgress', 'Отказавшихся клиентов нет');
+    return;
+  }
+  const settings = await loadCrmSettings();
+  const tab = await findOrOpenMessengerTab();
+  if (!tab || !tab.id) {
+    crmSetText('crmProgress', 'Не удалось открыть вкладку ВК');
+    return;
+  }
+  const ready = await ensureMessengerContentScript(tab.id);
+  if (!ready) {
+    crmSetText('crmProgress', 'Откройте vk.com/im и нажмите «Перенести отказавшихся» ещё раз');
+    return;
+  }
+
+  crmSetText('crmProgress', `Запускаю перенос отказавшихся в папку «${settings.rejectedFolder}»: ${targets.length}…`);
+  const response = await sendCrmCommand(tab.id, {
+    action: 'CRM_MOVE_REJECTED_BULK',
+    clients: targets.map((client) => ({ peerId: client.peerId, name: client.name || '' })),
+    sourceFolder: settings.sourceFolder,
+    rejectedFolder: settings.rejectedFolder
+  }, 2);
+
+  if (response && response.ok) {
+    crmSetText('crmProgress', `Переношу отказавшихся в папку «${settings.rejectedFolder}»: ${targets.length} диалогов…`);
+  } else if (response && response.reason === 'already-running') {
+    crmSetText('crmProgress', 'Сейчас уже выполняется обход или перенос — дождитесь завершения');
+  } else {
+    const reason = (response && response.reason) || 'не удалось запустить перенос';
+    crmSetText('crmProgress', `Не удалось перенести отказавшихся: ${reason}`);
+  }
+}
+
 const tabParserButton = document.getElementById('tabParserBtn');
 if (tabParserButton) tabParserButton.addEventListener('click', () => switchTab('parser'));
 const tabClientsButton = document.getElementById('tabClientsBtn');
@@ -1358,6 +1503,21 @@ if (crmStopButton) {
       await stopCrmScan();
     } catch (error) {
       crmSetText('crmProgress', 'Не удалось остановить обход');
+    }
+  });
+}
+
+const crmMoveRejectedButton = document.getElementById('crmMoveRejectedBtn');
+if (crmMoveRejectedButton) {
+  crmMoveRejectedButton.addEventListener('click', async () => {
+    if (crmMoveRejectedButton.disabled) return;
+    crmMoveRejectedButton.disabled = true;
+    try {
+      await bulkMoveRejectedCrmClients();
+    } catch (error) {
+      crmSetText('crmProgress', 'Не удалось перенести отказавшихся');
+    } finally {
+      crmMoveRejectedButton.disabled = false;
     }
   });
 }

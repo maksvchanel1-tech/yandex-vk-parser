@@ -18,6 +18,8 @@
 
   let scanning = false;
   let stopRequested = false;
+  // Диалоги, убранные из папки «Фриланс» на этапе 1 и ожидающие добавления в папку отказавшихся на этапе 2.
+  let pendingMoveToRejected = [];
 
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -645,6 +647,170 @@
 
   const FOLDER_MENU_ITEM_SELECTOR = 'button[role="menuitem"][aria-label="Добавить в папку"]';
   const FOLDER_CHECKBOX_SELECTOR = 'button[role="menuitemcheckbox"]';
+  const DIALOG_ACTION_BUTTON_SELECTOR = 'button[aria-label="Действия с чатом"].ConvoListItem__action';
+  const ALL_DIALOGS_TAB_SELECTOR = '#filters__all_label';
+
+  // Элемент списка диалогов по peerId (разметка VK Messenger: .ConvoListItem[data-peer-id]).
+  function findDialogListItem(peerId) {
+    const id = String(peerId || '').trim();
+    if (!id) return null;
+    const selectors = [
+      `.ConvoListItem[data-peer-id="${id}"]`,
+      `[data-peer-id="${id}"]`,
+      `[data-peer="${id}"]`,
+      `[data-dialog-id="${id}"]`
+    ];
+    for (const selector of selectors) {
+      try {
+        const found = Array.from(document.querySelectorAll(selector)).find(isVisible);
+        if (found) return found;
+      } catch (error) {
+        // некорректный селектор — пропускаем
+      }
+    }
+    return null;
+  }
+
+  // Плавно прокручивает список диалогов вниз, пока нужный диалог не появится в DOM.
+  async function ensureDialogListItemVisible(peerId) {
+    let listItem = findDialogListItem(peerId);
+    if (listItem) {
+      try {
+        listItem.scrollIntoView({ block: 'center' });
+      } catch (error) {
+        // пропускаем
+      }
+      await pause(200);
+      return listItem;
+    }
+
+    const root = findDialogsRoot();
+    const scroller = (root && typeof root.scrollBy === 'function') ? root : (document.scrollingElement || document.documentElement);
+    let wrappedToTop = false;
+    let lastScrollTop = -1;
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      try {
+        if (root && root.scrollHeight > root.clientHeight) root.scrollBy({ top: 400, behavior: 'smooth' });
+        else if (scroller && typeof scroller.scrollBy === 'function') scroller.scrollBy({ top: 400, behavior: 'smooth' });
+        else window.scrollBy(0, 400);
+      } catch (error) {
+        // пропускаем
+      }
+      await pause(400);
+      listItem = findDialogListItem(peerId);
+      if (listItem) {
+        try {
+          listItem.scrollIntoView({ block: 'center' });
+        } catch (error) {
+          // пропускаем
+        }
+        await pause(200);
+        return listItem;
+      }
+      const currentTop = root && typeof root.scrollTop === 'number' ? root.scrollTop : (scroller ? scroller.scrollTop : 0);
+      if (currentTop === lastScrollTop) {
+        if (wrappedToTop) break;
+        wrappedToTop = true;
+        try {
+          if (root && typeof root.scrollTop === 'number') root.scrollTop = 0;
+          else if (scroller) scroller.scrollTop = 0;
+        } catch (error) {
+          // пропускаем
+        }
+        await pause(400);
+      }
+      lastScrollTop = currentTop;
+    }
+    return null;
+  }
+
+  // Поиск видимого пункта меню (role="menuitem") по точному aria-label или тексту.
+  function findMenuItemByLabel(label) {
+    const target = String(label || '').trim().toLowerCase();
+    if (!target) return null;
+    const direct = Array.from(document.querySelectorAll('button[role="menuitem"][aria-label]'))
+      .find((element) => isVisible(element) && (element.getAttribute('aria-label') || '').trim().toLowerCase() === target);
+    if (direct) return direct;
+    return Array.from(document.querySelectorAll('button[role="menuitem"], [role="menuitem"]'))
+      .find((element) => isVisible(element) && textOf(element).toLowerCase() === target) || null;
+  }
+
+  // Открывает меню конкретного диалога в списке: клик по кнопке «Действия с чатом» или contextmenu.
+  async function openDialogListItemMenu(peerId) {
+    const listItem = await ensureDialogListItemVisible(peerId);
+    if (!listItem) return false;
+    try {
+      listItem.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      listItem.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+    } catch (error) {
+      // пропускаем
+    }
+    await pause(150);
+
+    const actionButton = listItem.querySelector(DIALOG_ACTION_BUTTON_SELECTOR)
+      || Array.from(listItem.querySelectorAll('button[aria-label]'))
+        .find((button) => isVisible(button) && /действия с чатом/i.test(button.getAttribute('aria-label') || ''))
+      || null;
+    if (actionButton && isVisible(actionButton)) {
+      try {
+        actionButton.click();
+      } catch (error) {
+        openContextMenu(listItem);
+      }
+    } else {
+      openContextMenu(listItem);
+    }
+    await pause(400);
+    return true;
+  }
+
+  // ЭТАП 1: во вкладке папки (например, «Фриланс») доступен только пункт «Убрать из папки».
+  async function removeDialogFromCurrentFolder(peerId, name) {
+    const menuOpened = await openDialogListItemMenu(peerId);
+    if (!menuOpened) {
+      console.warn('[CRM Messenger] Не найдено меню диалога для «Убрать из папки»:', name);
+      return false;
+    }
+    const removeItem = findMenuItemByLabel('Убрать из папки');
+    if (!removeItem) {
+      closeContextMenu();
+      console.warn('[CRM Messenger] Не найден пункт «Убрать из папки» для диалога:', name);
+      return false;
+    }
+    try {
+      removeItem.click();
+    } catch (error) {
+      closeContextMenu();
+      return false;
+    }
+    await pause(500);
+    return true;
+  }
+
+  // Переключение на вкладку «Все» — только там появляется пункт «Добавить в папку».
+  async function switchToAllDialogsTab() {
+    let allTab = null;
+    try {
+      allTab = document.querySelector(ALL_DIALOGS_TAB_SELECTOR);
+    } catch (error) {
+      allTab = null;
+    }
+    if (!allTab) {
+      const candidates = Array.from(document.querySelectorAll('[role="tab"], [class*="Tabs"] [class*="item" i], button, a'));
+      allTab = candidates.find((element) => isVisible(element) && textOf(element).toLowerCase() === 'все') || null;
+    }
+    if (!allTab) {
+      console.warn('[CRM Messenger] Вкладка «Все» не найдена');
+      return false;
+    }
+    try {
+      allTab.click();
+    } catch (error) {
+      return false;
+    }
+    await pause(1200);
+    return true;
+  }
 
   function findAddToFolderMenuItem() {
     const direct = Array.from(document.querySelectorAll(FOLDER_MENU_ITEM_SELECTOR)).find(isVisible);
@@ -661,6 +827,86 @@
     return boxes.find((box) => (box.getAttribute('aria-label') || '').trim().toLowerCase() === target)
       || boxes.find((box) => textOf(box).toLowerCase() === target)
       || null;
+  }
+
+  // Проверка/установка чекбокса папки в подменю «Добавить в папку».
+  async function ensureRejectedFolderChecked(rejectedFolder) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const box = findFolderCheckbox(rejectedFolder);
+      if (!box) return false;
+      if (box.getAttribute('aria-checked') === 'true') return true;
+      try {
+        box.click();
+      } catch (error) {
+        return false;
+      }
+      await pause(400);
+    }
+    const finalBox = findFolderCheckbox(rejectedFolder);
+    return Boolean(finalBox && finalBox.getAttribute('aria-checked') === 'true');
+  }
+
+  // ЭТАП 2: во вкладке «Все» добавляет диалог в папку отказавшихся через «Добавить в папку».
+  async function addDialogToRejectedFolder(peerId, name, rejectedFolder) {
+    const menuOpened = await openDialogListItemMenu(peerId);
+    if (!menuOpened) {
+      console.warn('[CRM Messenger] Диалог не найден в списке «Все»:', name);
+      return false;
+    }
+    const addItem = findMenuItemByLabel('Добавить в папку') || findAddToFolderMenuItem();
+    if (!addItem) {
+      closeContextMenu();
+      console.warn('[CRM Messenger] Не найден пункт «Добавить в папку» для диалога:', name);
+      return false;
+    }
+    try {
+      addItem.click();
+    } catch (error) {
+      closeContextMenu();
+      return false;
+    }
+    await pause(500);
+
+    const checked = await ensureRejectedFolderChecked(rejectedFolder);
+    closeContextMenu();
+    await pause(300);
+    return checked;
+  }
+
+  // Перенос всех диалогов, убранных из «Фриланса» на этапе 1, в папку отказавшихся.
+  async function movePendingDialogsToRejected(pending, rejectedFolder) {
+    const list = Array.isArray(pending) ? pending.filter((item) => item && item.peerId) : [];
+    if (list.length === 0) return { moved: 0, failed: 0 };
+    const switched = await switchToAllDialogsTab();
+    if (!switched) {
+      await setScanState({ message: 'Вкладка «Все» не найдена — перенос в папку отказавшихся не выполнен' });
+      return { moved: 0, failed: list.length };
+    }
+
+    let moved = 0;
+    let failed = 0;
+    for (const client of list) {
+      if (stopRequested) break;
+      const added = await addDialogToRejectedFolder(client.peerId, client.name, rejectedFolder);
+      if (added) {
+        moved += 1;
+        await upsertClient({
+          peerId: client.peerId,
+          folderMoved: true,
+          folderMovedAt: Date.now(),
+          folderMoveReason: ''
+        });
+      } else {
+        failed += 1;
+        await upsertClient({
+          peerId: client.peerId,
+          folderMoveReason: 'add-to-folder-failed'
+        });
+      }
+      await pause(400);
+    }
+    console.log('[CRM Messenger] Этап 2 (добавить в папку отказавшихся):', { moved, failed, rejectedFolder });
+    return { moved, failed };
   }
 
   function openContextMenu(element) {
@@ -753,15 +999,62 @@
     }
   }
 
+  // Перенос диалога в папку отказавшихся по двухэтапному сценарию:
+  // 1) если мы во вкладке папки (например, «Фриланс») — в меню есть только «Убрать из папки»;
+  // 2) затем переключаемся на вкладку «Все» и добавляем диалог через «Добавить в папку».
+  // Если мы уже во вкладке «Все» — работаем с чекбоксами папок в подменю «Добавить в папку».
   async function moveDialogToFolder(item, sourceFolder, rejectedFolder) {
-    const menuOpened = await openFolderMenu(item);
+    if (!item || !item.peerId) {
+      return { moved: false, addedToRejected: false, removedFromSource: false, reason: 'item-missing' };
+    }
+    const name = item.name || '';
+
+    const menuOpened = await openDialogListItemMenu(item.peerId);
     if (!menuOpened) {
-      console.warn('[CRM Messenger] Не найдено меню «Добавить в папку» для диалога:', item && item.name);
+      console.warn('[CRM Messenger] Не найдено меню диалога для переноса:', name);
       return { moved: false, addedToRejected: false, removedFromSource: false, reason: 'menu-not-found' };
     }
 
-    const submenuOpened = await openAddToFolderSubmenu();
-    if (!submenuOpened) {
+    const removeItem = findMenuItemByLabel('Убрать из папки');
+    if (removeItem) {
+      // ЭТАП 1: убираем диалог из текущей папки.
+      try {
+        removeItem.click();
+      } catch (error) {
+        closeContextMenu();
+        return { moved: false, addedToRejected: false, removedFromSource: false, reason: 'remove-from-folder-failed' };
+      }
+      await pause(500);
+
+      // ЭТАП 2: переключаемся на «Все» и добавляем в папку отказавшихся.
+      const switchedToAll = await switchToAllDialogsTab();
+      if (!switchedToAll) {
+        return { moved: false, addedToRejected: false, removedFromSource: true, reason: 'all-tab-not-found' };
+      }
+      const addedToRejected = await addDialogToRejectedFolder(item.peerId, name, rejectedFolder);
+      return {
+        moved: addedToRejected,
+        addedToRejected,
+        removedFromSource: true,
+        reason: addedToRejected ? '' : 'add-to-rejected-failed'
+      };
+    }
+
+    // Вкладка «Все»: пункт «Добавить в папку» с чекбоксами папок.
+    const addItem = findMenuItemByLabel('Добавить в папку') || findAddToFolderMenuItem();
+    if (!addItem) {
+      closeContextMenu();
+      console.warn('[CRM Messenger] Не найдено меню «Добавить в папку» для диалога:', name);
+      return { moved: false, addedToRejected: false, removedFromSource: false, reason: 'menu-not-found' };
+    }
+    try {
+      addItem.click();
+    } catch (error) {
+      closeContextMenu();
+      return { moved: false, addedToRejected: false, removedFromSource: false, reason: 'folder-list-not-found' };
+    }
+    await pause(500);
+    if (!document.querySelector(FOLDER_CHECKBOX_SELECTOR)) {
       closeContextMenu();
       return { moved: false, addedToRejected: false, removedFromSource: false, reason: 'folder-list-not-found' };
     }
@@ -871,16 +1164,22 @@
 
     // Авто-перенос: ТОЛЬКО отказ с высокой уверенностью (включая «молчунов» старше 7 дней).
     // Молчание до 7 дней и нейтральные ответы не трогаем.
+    // Этап 1 (во время обхода «Фриланса»): запоминаем диалог и убираем его из текущей папки
+    // через пункт меню «Убрать из папки». Добавление в папку отказавшихся — этап 2 после обхода.
     const alreadyMoved = Boolean(existing && existing.folderMoved === true) || record.folderMoved === true;
     if (context.autoMove && record.status === 'rejected' && Number(record.confidence) >= AUTO_MOVE_MIN_CONFIDENCE && !alreadyMoved) {
-      const moveResult = await moveDialogToFolder(item, context.sourceFolder, context.rejectedFolder);
+      const pendingEntry = { peerId: item.peerId, name: peerName || item.name };
+      if (!pendingMoveToRejected.some((entry) => entry.peerId === pendingEntry.peerId)) {
+        pendingMoveToRejected.push(pendingEntry);
+      }
+      const removedFromSource = await removeDialogFromCurrentFolder(pendingEntry.peerId, pendingEntry.name);
       await upsertClient({
         peerId: item.peerId,
-        folderMoved: moveResult.moved === true,
-        folderMovedAt: moveResult.moved ? Date.now() : null,
-        folderMoveReason: moveResult.reason || ''
+        folderMoved: false,
+        folderMovedAt: null,
+        folderMoveReason: removedFromSource ? 'removed-from-source-awaiting-rejected' : 'remove-from-folder-failed'
       });
-      console.log('[CRM Messenger] Перенос в папку отказавшихся:', peerName || item.name, moveResult);
+      console.log('[CRM Messenger] Этап 1 (убрать из папки):', pendingEntry.name, { removedFromSource });
     }
 
     return { skipped: false, client: record };
@@ -924,6 +1223,7 @@
       let skipped = 0;
       let emptyAttempts = 0;
       let guard = 0;
+      pendingMoveToRejected = [];
 
       while (!stopRequested && guard < MAX_DIALOGS_PER_RUN * 4) {
         guard += 1;
@@ -968,6 +1268,17 @@
         await setScanState({ processed, analyzed, skipped, total: processedIds.size });
         if (processed >= MAX_DIALOGS_PER_RUN) break;
         await pause(250);
+      }
+
+      // ЭТАП 2: обход «Фриланса» завершён — переключаемся на «Все» и добавляем
+      // убранные диалоги в папку отказавшихся (пункт «Добавить в папку» есть только там).
+      if (pendingMoveToRejected.length > 0) {
+        const pendingToMove = pendingMoveToRejected.slice();
+        await setScanState({
+          message: `Переношу в папку «${rejectedFolder}»: ${pendingToMove.length} диалогов`
+        });
+        const moveSummary = await movePendingDialogsToRejected(pendingToMove, rejectedFolder);
+        console.log('[CRM Messenger] Итог переноса в папку отказавшихся:', moveSummary);
       }
 
       await setScanState({

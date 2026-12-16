@@ -50,7 +50,19 @@
     button.danger { background: #fce8e6; color: #a50e0e; }
     .full { width: 100%; margin-top: 10px; }
     .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
-    .summary { display: flex; justify-content: space-between; align-items: center; margin-top: 14px; font-size: 12px; }
+    .summary { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 14px; font-size: 12px; }
+    .summary-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .mini-button {
+      min-height: 0;
+      padding: 4px 8px;
+      border-radius: 6px;
+      background: #e8eaed;
+      color: #202124;
+      font-size: 11px;
+      line-height: 1.2;
+      white-space: nowrap;
+    }
+    .mini-button:hover { background: #dadce0; }
     #status { color: #5f6368; }
     #leads { display: grid; gap: 8px; max-height: 240px; overflow-y: auto; }
     .lead {
@@ -81,6 +93,24 @@
       line-height: 1;
     }
     .lead-delete:hover { background: #fce8e6; color: #a50e0e; }
+    .lead-recheck {
+      position: absolute;
+      top: 6px;
+      right: 30px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 20px;
+      height: 20px;
+      min-height: 0;
+      padding: 0;
+      border-radius: 50%;
+      background: transparent;
+      color: #5f6368;
+      font-size: 12px;
+      line-height: 1;
+    }
+    .lead-recheck:hover { background: #e8eaed; color: #202124; }
     .vk-checked-badge { display: inline-block; margin: 0 0 8px; padding: 4px 6px; border-radius: 5px; background: #e1f3e6; color: #18743b; font-size: 10px; font-weight: 700; }
     .site-badge { display: inline-block; margin: 0 0 8px; padding: 4px 6px; border-radius: 5px; font-size: 10px; font-weight: 700; }
     .site-badge.no-website { background: #e1f3e6; color: #18743b; }
@@ -110,7 +140,10 @@
 
   <div class="summary">
     <strong>Найдено: <span id="count">0</span></strong>
-    <span id="status" role="status">Ожидание</span>
+    <span class="summary-right">
+      <span id="status" role="status">Ожидание</span>
+      <button id="recheckVkBtn" class="mini-button" type="button" title="Сбросить статусы проверки ВК и запустить очередь заново">Перепроверить ВК</button>
+    </span>
   </div>
 
   <h2>Компании без сайта с ВКонтакте</h2>

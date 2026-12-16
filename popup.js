@@ -47,6 +47,89 @@ async function removeLead(lead, index) {
   await saveLeads(currentLeads);
 }
 
+async function startVkCheckQueue() {
+  const state = await chrome.storage.local.get({ leads: [], vkChecking: false, vkCheckProgress: 0, vkCheckTotal: 0, vkCheckTabId: null });
+  const leads = Array.isArray(state.leads)
+    ? state.leads.map((lead) => ({ ...lead, vkChecked: lead.vkChecked === true }))
+    : [];
+  const firstIndex = leads.findIndex((lead) => lead.vkChecked !== true);
+
+  if (firstIndex === -1) {
+    setStatus('Нет компаний для проверки');
+    return;
+  }
+
+  const lead = leads[firstIndex];
+  if (!lead.vkUrl) {
+    setStatus('У первой компании отсутствует ссылка ВК');
+    return;
+  }
+
+  await new Promise((resolve, reject) => {
+    chrome.storage.local.set({
+      leads,
+      vkChecking: true,
+      vkCheckProgress: firstIndex + 1,
+      vkCheckTotal: leads.length
+    }, () => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+        return;
+      }
+      resolve();
+    });
+  });
+
+  let reusedTab = false;
+  if (state.vkChecking === true && state.vkCheckTabId) {
+    try {
+      await chrome.tabs.update(state.vkCheckTabId, { url: lead.vkUrl, active: true });
+      reusedTab = true;
+    } catch (error) {
+      reusedTab = false;
+    }
+  }
+
+  if (!reusedTab) await chrome.tabs.create({ url: lead.vkUrl, active: true });
+  setStatus(`Проверка ВК: ${firstIndex + 1} из ${leads.length}`);
+}
+
+function resetLeadVkCheck(lead) {
+  lead.vkChecked = false;
+  lead.siteStatus = null;
+  lead.detectedSiteUrl = null;
+  return lead;
+}
+
+async function recheckAllLeads() {
+  const leads = await getLeads();
+  if (leads.length === 0) {
+    setStatus('Нет компаний для проверки');
+    return;
+  }
+
+  const resetLeads = leads.map((lead) => resetLeadVkCheck(lead));
+  await saveLeads(resetLeads);
+  await renderLeads();
+  await startVkCheckQueue();
+}
+
+async function recheckSingleLead(lead, index) {
+  const currentLeads = await getLeads();
+  const matchIndex = lead.vkUrl
+    ? currentLeads.findIndex((item) => item.vkUrl === lead.vkUrl)
+    : index;
+  if (matchIndex < 0 || matchIndex >= currentLeads.length) return;
+
+  const [target] = currentLeads.splice(matchIndex, 1);
+  resetLeadVkCheck(target);
+  // vk_checker.js всегда проверяет первую непроверенную группу, поэтому ставим карточку первой в очереди.
+  currentLeads.unshift(target);
+  await saveLeads(currentLeads);
+  await renderLeads();
+  await startVkCheckQueue();
+}
+
 function sendTabMessage(tabId, message) {
   return new Promise((resolve, reject) => {
     chrome.tabs.sendMessage(tabId, message, (response) => {
@@ -194,11 +277,27 @@ async function renderLeads() {
       }
     });
 
+    const recheckButton = document.createElement('button');
+    recheckButton.type = 'button';
+    recheckButton.className = 'lead-recheck';
+    recheckButton.textContent = '↻';
+    recheckButton.title = 'Перепроверить ВК';
+    recheckButton.setAttribute('aria-label', 'Перепроверить ВК');
+    recheckButton.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      try {
+        await recheckSingleLead(lead, index);
+      } catch (error) {
+        setStatus('Не удалось запустить перепроверку ВК');
+      }
+    });
+
     card.append(name);
     if (badge) card.append(badge);
     if (siteLink) card.append(siteLink);
     card.append(actions);
     card.append(deleteButton);
+    card.append(recheckButton);
     card.dataset.index = String(index);
     leadsElement.append(card);
   });
@@ -322,52 +421,17 @@ document.getElementById('clear').addEventListener('click', async () => {
 
 document.getElementById('checkVkBtn').addEventListener('click', async () => {
   try {
-    const state = await chrome.storage.local.get({ leads: [], vkChecking: false, vkCheckProgress: 0, vkCheckTotal: 0, vkCheckTabId: null });
-    const leads = Array.isArray(state.leads)
-      ? state.leads.map((lead) => ({ ...lead, vkChecked: lead.vkChecked === true }))
-      : [];
-    const firstIndex = leads.findIndex((lead) => lead.vkChecked !== true);
-
-    if (firstIndex === -1) {
-      setStatus('Нет компаний для проверки');
-      return;
-    }
-
-    const lead = leads[firstIndex];
-    if (!lead.vkUrl) {
-      setStatus('У первой компании отсутствует ссылка ВК');
-      return;
-    }
-
-    await new Promise((resolve, reject) => {
-      chrome.storage.local.set({
-        leads,
-        vkChecking: true,
-        vkCheckProgress: firstIndex + 1,
-        vkCheckTotal: leads.length
-      }, () => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-          return;
-        }
-        resolve();
-      });
-    });
-
-    let reusedTab = false;
-    if (state.vkChecking === true && state.vkCheckTabId) {
-      try {
-        await chrome.tabs.update(state.vkCheckTabId, { url: lead.vkUrl, active: true });
-        reusedTab = true;
-      } catch (error) {
-        reusedTab = false;
-      }
-    }
-
-    if (!reusedTab) await chrome.tabs.create({ url: lead.vkUrl, active: true });
-    setStatus(`Проверка ВК: ${firstIndex + 1} из ${leads.length}`);
+    await startVkCheckQueue();
   } catch (error) {
     setStatus('Не удалось запустить проверку ВК');
+  }
+});
+
+document.getElementById('recheckVkBtn').addEventListener('click', async () => {
+  try {
+    await recheckAllLeads();
+  } catch (error) {
+    setStatus('Не удалось запустить перепроверку ВК');
   }
 });
 

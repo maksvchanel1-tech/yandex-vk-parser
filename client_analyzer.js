@@ -21,9 +21,16 @@
   // Мягкий отказ (причина) — снимаем 35 баллов.
   const REJECTION_SOFT = /(уже\s*есть\s*сайт|сайт\s*уже\s*есть|есть\s*свой\s*сайт|сайт\s*есть|работаем\s*с\s*другим\w*|есть\s*подрядчик|есть\s*свой\s*человек|делает\s*друг\w*|есть\s*кому\s*делать)/i;
   // Интерес: вопросы про цену, сроки, примеры, функционал.
-  const INTEREST_PRICE = /(сколько\s*стоит|сколько\s*будет\s*стоить|цена|цену|стоимость|прайс|поч[её]м|тариф|сколько\s*по\s*деньгам)/i;
-  const INTEREST_TERMS = /(срок|сроки|сколько\s*времени|когда\s*будет|когда\s*готов|как\s*быстро|дедлайн|за\s*сколько\s*дней)/i;
-  const INTEREST_EXAMPLES = /(пример\w*|портфолио|покажите|можно\s*посмотреть|как\s*выглядит|продемонстрир\w*|кейс\w*)/i;
+  // Границы слов важны: «например» не должно считаться просьбой о примере, а «сценарий» — вопросом о цене.
+  const INTEREST_PRICE = /(?:^|[^а-яёa-z])(сколько|цен[аыуе]|стоимост\w*|прайс\w*|поч[её]м|тариф\w*|по\s*деньгам)/i;
+  const INTEREST_TERMS = /(?:^|[^а-яёa-z])(срок\w*|сколько\s*времени|когда\s*будет|когда\s*готов\w*|как\s*быстро|дедлайн\w*|за\s*сколько\s*дней)/i;
+  const INTEREST_EXAMPLES = /(?:^|[^а-яёa-z])(пример\w*|портфолио|покажите|можно\s*посмотреть|как\s*выглядит|продемонстрир\w*|кейс\w*|скинь\w*|скин\w*|пришли\w*|вышли\w*|отправь\w*)/i;
+  // Согласие / живой интерес: «да», «интересно», «давайте», «ок» и т.п.
+  const INTEREST_AGREE = /(?:^|[^а-яёa-z])(да|ага|угу|ок|окей|давай|давайте|интересно|согласен|согласна|подходит|беру|хочу)(?![а-яёa-z])/i;
+  // Молчание: последним писал я, и с тех пор прошло больше 7 дней.
+  const CRM_SILENCE_DAYS_LIMIT = 7;
+  const CRM_SILENCE_PENALTY = 40;
+  const CRM_SILENCE_REASON = 'Клиент не отвечает более 7 дней';
   const INTEREST_FEATURES = /(функционал\w*|каталог|корзин\w*|что\s*входит|как\s*это\s*работает|оплат[ауы]|доставк\w*|личный\s*кабинет|админк\w*|интеграц\w*|форм[аы]\s*заявк\w*)/i;
   const INTEREST_INITIATIVE = /(хочу|нужен\s*сайт|нужна\s*страница|нужен\s*лендинг|заказать|оформить|давайте\s*попробуем|готов\w*\s*обсуд\w*|интересн\w*,?\s*расскаж\w*|расскажите\s*подробнее|пришлите\s*кп|вышлите\s*кп|что\s*предлагаете)/i;
   // Возражения (не отказ).
@@ -56,15 +63,41 @@
     return CRM_STATUS_LABELS[status] || CRM_STATUS_LABELS.waiting;
   }
 
+  function crmNormalizeDaysAgo(rawValue) {
+    if (rawValue === null || rawValue === undefined || rawValue === '') return null;
+    const value = Number(rawValue);
+    if (!Number.isFinite(value) || value < 0) return null;
+    return Math.floor(value);
+  }
+
   function crmGetMessages(client) {
     const list = client && Array.isArray(client.messages) ? client.messages : [];
     return list
       .filter((message) => message && String(message.text || '').trim())
-      .map((message) => ({
-        text: String(message.text).replace(/\s+/g, ' ').trim(),
-        outgoing: message.outgoing === true,
-        time: String(message.timeLabel || message.datetime || '').trim()
-      }));
+      .map((message) => {
+        const direction = message.direction === 'outgoing' || message.outgoing === true ? 'outgoing' : 'incoming';
+        return {
+          text: String(message.text).replace(/\s+/g, ' ').trim(),
+          direction,
+          outgoing: direction === 'outgoing',
+          daysAgo: crmNormalizeDaysAgo(message.daysAgo),
+          date: String(message.date || '').trim(),
+          time: String(message.timeLabel || message.datetime || '').trim()
+        };
+      });
+  }
+
+  // lastMsg = messages[messages.length - 1] в хронологическом порядке.
+  function crmGetLastMessage(messages) {
+    const list = Array.isArray(messages) ? messages : [];
+    const lastMessage = list.length > 0 ? list[list.length - 1] : null;
+    if (!lastMessage) {
+      return { lastMessage: null, lastIsOutgoing: false, lastDaysAgo: null, silentTooLong: false };
+    }
+    const lastIsOutgoing = lastMessage.direction === 'outgoing';
+    const lastDaysAgo = lastIsOutgoing ? crmNormalizeDaysAgo(lastMessage.daysAgo) : null;
+    const silentTooLong = lastIsOutgoing && lastDaysAgo !== null && lastDaysAgo > CRM_SILENCE_DAYS_LIMIT;
+    return { lastMessage, lastIsOutgoing, lastDaysAgo, silentTooLong };
   }
 
   function crmHasQuestion(rawText) {
@@ -98,7 +131,26 @@
         ? `Мы написали ${outgoing.length} сообщ., ответа клиента пока нет.`
         : 'Сообщений в переписке не найдено.';
 
+    const silence = crmGetLastMessage(messages);
+
     if (incoming.length === 0) {
+      // Клиент молчит дольше 7 дней после нашего сообщения — это «молчун», переносим в отказавшиеся.
+      if (silence.silentTooLong) {
+        const silenceScore = crmClamp(CRM_BASE_SCORE - CRM_SILENCE_PENALTY, 0, 100);
+        return {
+          status: 'rejected',
+          score: silenceScore,
+          confidence: 0.95,
+          summary: `${dialogueSummary} Последнее сообщение отправлено ${silence.lastDaysAgo} дн. назад.`,
+          reason: CRM_SILENCE_REASON,
+          positive,
+          negative: [CRM_SILENCE_REASON],
+          objections,
+          rejectionReason: CRM_SILENCE_REASON,
+          nextAction: 'Перенести диалог в папку отказавшихся: клиент не отвечает более 7 дней',
+          probability: null
+        };
+      }
       return {
         status: 'waiting',
         score,
@@ -124,6 +176,7 @@
     if (INTEREST_EXAMPLES.test(tailText)) interestSignals.push({ weight: 12, label: 'Просит примеры/портфолио' });
     if (INTEREST_FEATURES.test(tailText)) interestSignals.push({ weight: 12, label: 'Уточняет функционал' });
     if (INTEREST_INITIATIVE.test(tailText)) interestSignals.push({ weight: 20, label: 'Проявляет инициативу' });
+    if (INTEREST_AGREE.test(tailText)) interestSignals.push({ weight: 20, label: 'Соглашается или проявляет живой интерес' });
 
     // Клиент уже писал несколько раз, задаёт вопросы.
     const clientRepliesALot = incoming.length >= 3;
@@ -149,10 +202,19 @@
       negative.push(rejectionReason);
       reason = 'Клиент прямо отказался от предложения';
       nextAction = 'Не тратить время: перенести диалог в папку отказавшихся';
+    } else if (silence.silentTooLong) {
+      // Последним писал я, ответа нет больше 7 дней — «молчун», авто-перенос в отказавшиеся.
+      status = 'rejected';
+      score -= CRM_SILENCE_PENALTY;
+      confidence = 0.95;
+      rejectionReason = CRM_SILENCE_REASON;
+      negative.push(CRM_SILENCE_REASON);
+      reason = CRM_SILENCE_REASON;
+      nextAction = 'Перенести диалог в папку отказавшихся: клиент не отвечает более 7 дней';
     } else if (softRejectionMatch && !lastHasQuestion) {
       status = 'rejected';
       score -= 35;
-      confidence = 0.9;
+      confidence = 0.95;
       rejectionReason = `Отказ по причине: «${crmShorten(softRejectionMatch[0], 60)}»`;
       negative.push(rejectionReason);
       reason = 'Клиент отказался: есть свой сайт или другой подрядчик';
@@ -251,8 +313,8 @@
     confidence = crmClamp(Number(confidence.toFixed(2)), 0, 1);
 
     const summary = crmShorten(safeRaw.summary || safeRaw.dialogueSummary, 700) || fallback.summary;
-    const reason = crmShorten(safeRaw.reason || safeRaw.scoreReason, 240) || fallback.reason;
-    const nextAction = crmShorten(safeRaw.nextAction || safeRaw.next_action || safeRaw.recommendation, 240) || fallback.nextAction;
+    let reason = crmShorten(safeRaw.reason || safeRaw.scoreReason, 240) || fallback.reason;
+    let nextAction = crmShorten(safeRaw.nextAction || safeRaw.next_action || safeRaw.recommendation, 240) || fallback.nextAction;
     let rejectionReason = crmShorten(safeRaw.rejectionReason || safeRaw.rejection_reason, 200) || null;
     const positive = crmToTextList(safeRaw.positive || safeRaw.positive_signals, 6);
     const negative = crmToTextList(safeRaw.negative || safeRaw.negative_signals, 6);
@@ -260,24 +322,40 @@
 
     // ===== Жёсткие страховки: их нельзя нарушать даже ИИ =====
     const allIncomingText = incoming.map((message) => message.text).join(' \n ');
+    const silence = crmGetLastMessage(messages);
 
-    // 1) Клиент вообще не ответил — это не отказ и не повод списывать баллы.
-    if (incoming.length === 0) {
-      status = 'waiting';
-      score = crmClamp(Math.max(score, CRM_BASE_SCORE), 0, 100);
-      rejectionReason = null;
-    }
+    if (silence.silentTooLong) {
+      // «Молчун»: последним писал я, ответа нет больше 7 дней → отказ с высокой уверенностью.
+      // Это единственное исключение из правила «молчание — не отказ».
+      if (source === 'gemini') {
+        // ИИ не всегда знает про сроки — доводим штраф и статус правилом.
+        score = crmClamp(score - CRM_SILENCE_PENALTY, 0, 100);
+      }
+      status = 'rejected';
+      confidence = Math.max(confidence, 0.95);
+      rejectionReason = CRM_SILENCE_REASON;
+      reason = CRM_SILENCE_REASON;
+      nextAction = 'Перенести диалог в папку отказавшихся: клиент не отвечает более 7 дней';
+      if (!negative.includes(CRM_SILENCE_REASON)) negative.push(CRM_SILENCE_REASON);
+    } else {
+      // 1) Клиент вообще не ответил (и прошло не больше 7 дней) — не отказ и не повод списывать баллы.
+      if (incoming.length === 0) {
+        status = 'waiting';
+        score = crmClamp(Math.max(score, CRM_BASE_SCORE), 0, 100);
+        rejectionReason = null;
+      }
 
-    // 2) Отказ засчитываем только при явных словах отказа в переписке.
-    if (status === 'rejected' && !REJECTION_HARD.test(allIncomingText) && !REJECTION_SOFT.test(allIncomingText)) {
-      status = 'waiting';
-      rejectionReason = null;
-    }
+      // 2) Отказ засчитываем только при явных словах отказа в переписке.
+      if (status === 'rejected' && !REJECTION_HARD.test(allIncomingText) && !REJECTION_SOFT.test(allIncomingText)) {
+        status = 'waiting';
+        rejectionReason = null;
+      }
 
-    // 3) Мягкий отказ без высокой уверенности считаем нейтральным ожиданием.
-    if (status === 'rejected' && confidence < 0.85 && !REJECTION_HARD.test(allIncomingText)) {
-      status = 'waiting';
-      rejectionReason = null;
+      // 3) Мягкий отказ без высокой уверенности считаем нейтральным ожиданием.
+      if (status === 'rejected' && confidence < 0.85 && !REJECTION_HARD.test(allIncomingText)) {
+        status = 'waiting';
+        rejectionReason = null;
+      }
     }
 
     return {
@@ -304,7 +382,11 @@
   function crmBuildPrompt(client) {
     const messages = crmGetMessages(client);
     const transcript = messages.slice(-120)
-      .map((message) => `${message.outgoing ? 'МЫ (фрилансер)' : 'КЛИЕНТ'}${message.time ? ` [${message.time}]` : ''}: ${message.text}`)
+      .map((message) => {
+        const stamp = [message.date, message.time].filter(Boolean).join(' ');
+        const age = message.daysAgo === null || message.daysAgo === undefined ? '' : ` (${message.daysAgo} дн. назад)`;
+        return `${message.direction === 'outgoing' ? 'МЫ (фрилансер)' : 'КЛИЕНТ'}${stamp ? ` [${stamp}]` : ''}${age}: ${message.text}`;
+      })
       .join('\n');
 
     return [
@@ -319,6 +401,9 @@
       '5. status = "success" только если клиент подтвердил заказ или оплату.',
       '6. Базовый score = 30. Итоговый score — целое число 0..100. status и score независимы.',
       '7. probability всегда null (статистики сделок ещё нет).',
+      '8. Если ПОСЛЕДНЕЕ сообщение отправлено нами и с него прошло БОЛЬШЕ 7 дней без ответа клиента — status = "rejected", confidence = 0.95, reason = "Клиент не отвечает более 7 дней", к score применить штраф -40.',
+      '9. Если последнее сообщение наше, но прошло 7 дней или меньше — status = "waiting" (ждёт ответа), в отказ не переносить.',
+      '10. Согласие и живой интерес ("да", "давайте", "интересно", "сколько", "цена", "пример", "скиньте") — status = "interested".',
       '',
       'Формат ответа (JSON):',
       '{"status":"interested|waiting|rejected|success","score":0,"confidence":0.0,"summary":"краткая сводка переписки","reason":"краткая причина оценки","positive":["..."],"negative":["..."],"objections":["..."],"rejectionReason":null,"nextAction":"рекомендация следующего шага","probability":null}',
@@ -364,6 +449,8 @@
     }
   }
 
+  // Ключ передаётся одновременно в query (?key=) и в заголовке x-goog-api-key —
+  // так работают и старые ключи AIza..., и новые ключи Google AI Studio формата AQ....
   function crmBuildGeminiEndpoints(apiKey) {
     const endpoints = [];
     CRM_GEMINI_MODELS.forEach((model) => {
@@ -397,7 +484,13 @@
           body: JSON.stringify(body)
         });
         if (!response.ok) {
-          console.warn('[CRM Analyzer] Gemini вернул ошибку:', response.status);
+          let reasonText = '';
+          try {
+            reasonText = String(await response.text()).slice(0, 300);
+          } catch (error) {
+            reasonText = '';
+          }
+          console.warn(`[CRM Analyzer] Gemini вернул ошибку ${response.status}${reasonText ? `: ${reasonText}` : ''}`);
           continue;
         }
         const data = await response.json();
@@ -429,6 +522,9 @@
       }
     }
     if (!analysis) {
+      if (key) {
+        console.warn('[CRM Analyzer] Gemini недоступен (нет сети/VPN или ошибка ключа) — переключаюсь на встроенный локальный анализатор');
+      }
       analysis = crmNormalizeAnalysis(crmAnalyzeLocally(client), client, 'local');
     }
     // Инварианты, которые нельзя нарушить ни при каком источнике.
@@ -444,6 +540,11 @@
     STATUSES: CRM_STATUSES,
     STATUS_LABELS: CRM_STATUS_LABELS,
     GEMINI_MODELS: CRM_GEMINI_MODELS,
+    SILENCE_DAYS_LIMIT: CRM_SILENCE_DAYS_LIMIT,
+    SILENCE_PENALTY: CRM_SILENCE_PENALTY,
+    SILENCE_REASON: CRM_SILENCE_REASON,
+    getLastMessage: crmGetLastMessage,
+    normalizeDaysAgo: crmNormalizeDaysAgo,
     getScoreCategory: crmGetScoreCategory,
     getStatusLabel: crmGetStatusLabel,
     analyzeLocally: crmAnalyzeLocally,

@@ -260,6 +260,10 @@
   // ===== 2. Сообщения и полная история переписки =====
 
   function findHistoryContainer() {
+    // Основной контейнер ленты сообщений VK Messenger.
+    const flow = Array.from(document.querySelectorAll(HISTORY_FLOW_SELECTOR)).find(isVisible);
+    if (flow) return flow;
+
     const selectors = [
       '[class*="History"]',
       '[data-testid*="history"]',
@@ -287,110 +291,188 @@
     return scrollables[0] || null;
   }
 
-  function collectMessageNodes(container) {
-    if (!container) return [];
-    const selectors = [
-      '[data-message-id]',
-      '[id^="message-"]',
-      '[data-testid="message"]',
-      '[class*="MessageItem"]',
-      '.im-mess',
-      '[class*="message-item"]'
-    ];
-    const nodes = [];
-    selectors.forEach((selector) => {
-      try {
-        container.querySelectorAll(selector).forEach((node) => nodes.push(node));
-      } catch (error) {
-        // пропускаем
-      }
-    });
-    const unique = Array.from(new Set(nodes)).filter(isVisible);
-    const topLevel = unique.filter((element) => !unique.some((other) => other !== element && other.contains(element)));
-    topLevel.sort((first, second) => {
-      if (first === second) return 0;
-      // eslint-disable-next-line no-bitwise
-      return first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
-    });
-    return topLevel;
+  // ===== Разметка VK Messenger: .ConvoHistory__flow / .ConvoHistory__dateStack / section.ConvoStack =====
+
+  const HISTORY_FLOW_SELECTOR = '.ConvoHistory__flow, div[role="list"][aria-label="Сообщения"]';
+  const DATE_STACK_SELECTOR = '.ConvoHistory__dateStack';
+  const DATE_SEPARATOR_SELECTOR = 'span.DateSeparator';
+  const MESSAGE_STACK_SELECTOR = 'section.ConvoStack, [role="listitem"]';
+  const MESSAGE_NODE_SELECTOR = '.ConvoMessageWithoutBubble, [data-testid="vkme_message_text"]';
+  const MESSAGE_TEXT_SELECTOR = '[data-testid="vkme_message_text"]';
+  const MESSAGE_TIME_SELECTOR = '.ConvoMessageInfoWithoutBubbles__date, [class*="__date"]';
+  const MESSAGE_AUTHOR_SELECTOR = '.PeerTitle__title';
+
+  function getTodayStart() {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate());
   }
 
-  function detectOutgoing(node, textElement, container) {
-    const inspect = (element) => {
-      let current = element;
-      for (let level = 0; current && level < 4; level += 1, current = current.parentElement) {
-        const classText = String(current.getAttribute && current.getAttribute('class') || '');
-        const dataTestId = String(current.getAttribute && current.getAttribute('data-testid') || '');
-        const marker = `${classText} ${dataTestId}`;
-        if (/--out\b|--out_|outgoing|is-out|--own|--sent/i.test(marker)) return true;
-        if (/--in\b|--in_|incoming|is-in|--received/i.test(marker)) return false;
+  // Сколько полных дней прошло от даты сообщения до сегодняшнего дня.
+  function daysBetween(fromStart, date) {
+    const target = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+    const days = Math.round((fromStart.getTime() - target.getTime()) / 86400000);
+    return days < 0 ? 0 : days;
+  }
+
+  // "14 декабря" / "15 декабря 2025" / "сегодня" / "вчера" → { date, label, daysAgo }.
+  function parseDateSeparator(element) {
+    if (!element) return null;
+    const label = String(element.getAttribute('aria-label') || element.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!label) return null;
+    const lower = label.toLowerCase();
+    const todayStart = getTodayStart();
+
+    if (/сегодня/.test(lower)) return { date: todayStart, label, daysAgo: 0 };
+    if (/вчера/.test(lower)) return { date: new Date(todayStart.getTime() - 86400000), label, daysAgo: 1 };
+
+    const wordsMatch = lower.match(/(\d{1,2})\s+([а-яё]{3,})\.?(?:\s+(\d{4}))?/);
+    if (wordsMatch) {
+      const month = RU_MONTHS[wordsMatch[2].slice(0, 3)];
+      if (month !== undefined) {
+        const now = new Date();
+        let year = wordsMatch[3] ? Number(wordsMatch[3]) : now.getFullYear();
+        // Если указанный месяц ещё не наступил в текущем году — значит, дата из прошлого года.
+        if (!wordsMatch[3] && month > now.getMonth()) year -= 1;
+        const date = new Date(year, month, Number(wordsMatch[1]));
+        if (!Number.isNaN(date.getTime())) return { date, label, daysAgo: daysBetween(todayStart, date) };
       }
-      return null;
-    };
+    }
 
-    const byClass = inspect(node);
-    if (byClass !== null) return byClass;
-    const byTextClass = inspect(textElement);
-    if (byTextClass !== null) return byTextClass;
+    const numericMatch = lower.match(/(\d{1,2})[.\-/](\d{1,2})(?:[.\-/](\d{2,4}))?/);
+    if (numericMatch) {
+      let year = numericMatch[3] ? Number(numericMatch[3]) : new Date().getFullYear();
+      if (year < 100) year += 2000;
+      const month = Number(numericMatch[2]) - 1;
+      if (!numericMatch[3] && month > new Date().getMonth()) year -= 1;
+      const date = new Date(year, month, Number(numericMatch[1]));
+      if (!Number.isNaN(date.getTime())) return { date, label, daysAgo: daysBetween(todayStart, date) };
+    }
 
-    // Геометрия: исходящие «пузыри» прижаты к правому краю ленты.
+    return null;
+  }
+
+  function countMessageNodes(container) {
+    if (!container) return 0;
+    if (container.querySelector(DATE_STACK_SELECTOR)) {
+      return container.querySelectorAll(MESSAGE_TEXT_SELECTOR).length;
+    }
+    return container.querySelectorAll(MESSAGE_NODE_SELECTOR).length;
+  }
+
+  // Текст берём строго из [data-testid="vkme_message_text"], <br> превращаем в пробел.
+  function extractMessageText(node) {
+    if (!node) return '';
     try {
-      const target = textElement || node;
-      const box = target.getBoundingClientRect();
-      const area = (container || document.body).getBoundingClientRect();
-      if (box.width === 0 || area.width === 0) return false;
-      return (box.left + box.width / 2) > (area.left + area.width / 2);
+      const clone = node.cloneNode(true);
+      clone.querySelectorAll('br').forEach((br) => br.replaceWith(' '));
+      return String(clone.textContent || '').replace(/\s+/g, ' ').trim();
     } catch (error) {
-      return false;
+      return textOf(node);
     }
   }
 
-  function parseMessageNode(node, container) {
-    const textSelectors = ['[class*="MessageText"]', '[class*="text" i]', '.im_msg_text', '[data-testid*="text"]'];
-    let textElement = null;
-    for (const selector of textSelectors) {
-      try {
-        const candidate = node.querySelector(selector);
-        if (candidate && textOf(candidate)) {
-          textElement = candidate;
-          break;
-        }
-      } catch (error) {
-        // пропускаем
-      }
+  function extractMessageTime(node) {
+    if (!node || !node.querySelector) return '';
+    const timeElement = node.querySelector(MESSAGE_TIME_SELECTOR);
+    return timeElement ? textOf(timeElement) : '';
+  }
+
+  function normalizeName(value) {
+    return String(value || '').toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ').trim();
+  }
+
+  // outgoing: у родительского section.ConvoStack есть класс ConvoStack--out
+  // ИЛИ автор .PeerTitle__title внутри блока не совпадает с именем собеседника.
+  function isOutgoingMessage(node, stack, peerName) {
+    const stackClass = String((stack && stack.getAttribute && stack.getAttribute('class')) || '');
+    if (/ConvoStack--out/.test(stackClass)) return true;
+
+    const scope = stack || node;
+    const authorElement = scope && scope.querySelector ? scope.querySelector(MESSAGE_AUTHOR_SELECTOR) : null;
+    const author = authorElement ? textOf(authorElement) : '';
+    if (author && peerName) {
+      return normalizeName(author) !== normalizeName(peerName);
+    }
+    return false;
+  }
+
+  function pushParsedMessage(node, stack, dateInfo, peerName, messages, seen) {
+    if (!node) return;
+    const isTextNode = Boolean(node.matches && node.matches(MESSAGE_TEXT_SELECTOR));
+    const textElement = isTextNode
+      ? node
+      : (node.querySelector ? node.querySelector(MESSAGE_TEXT_SELECTOR) : null);
+    if (!textElement) return;
+
+    const text = extractMessageText(textElement);
+    if (!text) return;
+
+    const outgoing = isOutgoingMessage(node, stack, peerName);
+    const timeLabel = extractMessageTime(node) || (isTextNode && stack ? extractMessageTime(stack) : '');
+    const dateLabel = dateInfo ? dateInfo.label : '';
+    const daysAgo = dateInfo && Number.isFinite(dateInfo.daysAgo) ? dateInfo.daysAgo : null;
+
+    let timestamp = dateInfo && dateInfo.date ? dateInfo.date.getTime() : null;
+    if (timestamp !== null && /^\d{1,2}:\d{2}$/.test(timeLabel)) {
+      const parts = timeLabel.split(':').map(Number);
+      const withTime = new Date(timestamp);
+      withTime.setHours(parts[0], parts[1], 0, 0);
+      timestamp = withTime.getTime();
     }
 
-    let text = textOf(textElement || node);
-    text = text.replace(/\s*\d{1,2}:\d{2}$/, '').trim();
-    if (!text) return null;
+    const dedupeKey = `${outgoing ? 'o' : 'i'}|${dateLabel}|${timeLabel}|${text}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
 
-    const outgoing = detectOutgoing(node, textElement, container);
-    const timeInfo = extractTimeLabel(node);
-    const rawId = node.getAttribute('data-message-id') || node.id || '';
-
-    return {
-      id: String(rawId || ''),
+    messages.push({
+      id: String(node.getAttribute('data-message-id') || node.id || ''),
       text,
+      direction: outgoing ? 'outgoing' : 'incoming',
       outgoing,
-      timeLabel: timeInfo.text,
-      datetime: timeInfo.datetime
-    };
+      timeLabel,
+      datetime: timestamp !== null ? new Date(timestamp).toISOString() : '',
+      date: dateLabel,
+      daysAgo
+    });
   }
 
-  function collectMessages(container) {
-    const nodes = collectMessageNodes(container);
+  // Идём сверху вниз: .ConvoHistory__dateStack → span.DateSeparator → section.ConvoStack → .ConvoMessageWithoutBubble.
+  function collectMessages(container, peerName) {
+    const flow = container || findHistoryContainer();
+    if (!flow) return [];
     const messages = [];
     const seen = new Set();
-    nodes.forEach((node) => {
-      const message = parseMessageNode(node, container);
-      if (!message) return;
-      const dedupeKey = message.id
-        ? `${message.outgoing ? 'o' : 'i'}:id:${message.id}`
-        : `${message.outgoing ? 'o' : 'i'}:${message.timeLabel}:${message.text}`;
-      if (seen.has(dedupeKey)) return;
-      seen.add(dedupeKey);
-      messages.push(message);
+
+    const dateStacks = Array.from(flow.querySelectorAll(DATE_STACK_SELECTOR));
+    if (dateStacks.length === 0) {
+      Array.from(flow.querySelectorAll(MESSAGE_NODE_SELECTOR)).forEach((node) => {
+        pushParsedMessage(node, node.closest(MESSAGE_STACK_SELECTOR), null, peerName, messages, seen);
+      });
+      return messages;
+    }
+
+    dateStacks.forEach((dateStack) => {
+      const separator = dateStack.querySelector(DATE_SEPARATOR_SELECTOR)
+        || dateStack.querySelector('span.DateSeparator, [class*="DateSeparator"]');
+      const dateInfo = parseDateSeparator(separator);
+
+      const stacks = Array.from(dateStack.querySelectorAll(MESSAGE_STACK_SELECTOR));
+      if (stacks.length === 0) {
+        Array.from(dateStack.querySelectorAll(MESSAGE_NODE_SELECTOR)).forEach((node) => {
+          pushParsedMessage(node, node.closest(MESSAGE_STACK_SELECTOR), dateInfo, peerName, messages, seen);
+        });
+        return;
+      }
+
+      stacks.forEach((stack) => {
+        const nodes = Array.from(stack.querySelectorAll(MESSAGE_NODE_SELECTOR));
+        if (nodes.length === 0) return;
+        // .ConvoMessageWithoutBubble и вложенный в него [data-testid="vkme_message_text"] — берём только внешний.
+        const topLevelNodes = nodes.filter((node) => !nodes.some((other) => other !== node && other.contains(node)));
+        topLevelNodes.forEach((node) => pushParsedMessage(node, stack, dateInfo, peerName, messages, seen));
+      });
     });
+
     return messages;
   }
   const RU_MONTHS = {
@@ -452,7 +534,7 @@
   async function loadFullHistory(container) {
     if (!container) return { complete: false, iterations: 0 };
     const scrollTarget = findScrollable(container) || container;
-    let previousCount = collectMessageNodes(container).length;
+    let previousCount = countMessageNodes(container);
     let complete = false;
     let iterations = 0;
 
@@ -465,7 +547,7 @@
         // пропускаем
       }
       await pause(HISTORY_SCROLL_PAUSE_MS);
-      const currentCount = collectMessageNodes(container).length;
+      const currentCount = countMessageNodes(container);
       if (currentCount === previousCount) {
         complete = true;
         break;
@@ -503,11 +585,52 @@
     return true;
   }
 
+  // Подпись диалога: входящие сообщения + «хвост» (кто писал последним и перевалило ли молчание за 7 дней).
+  // Из-за хвоста диалог переанализируется, когда молчание становится больше 7 дней (авто-перенос «молчуна»).
   function buildIncomingSignature(messages) {
-    return messages
+    const incomingPart = messages
       .filter((message) => message.outgoing !== true)
-      .map((message) => `${message.timeLabel || ''}|${message.text}`)
+      .map((message) => `${message.date || ''}|${message.timeLabel || ''}|${message.text}`)
       .join('\n');
+    const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
+    if (!lastMessage) return incomingPart;
+    const lastDirection = lastMessage.direction === 'outgoing' ? 'outgoing' : 'incoming';
+    const rawDaysAgo = lastMessage.daysAgo;
+    const daysBucket = rawDaysAgo === null || rawDaysAgo === undefined || !Number.isFinite(Number(rawDaysAgo))
+      ? 'unknown'
+      : (Number(rawDaysAgo) > 7 ? '>7d' : '<=7d');
+    return `${incomingPart}\n#tail:${lastDirection}|${daysBucket}|${lastMessage.text || ''}`;
+  }
+
+  // Имя собеседника берём из шапки открытого диалога (не из списка диалогов и не из ленты сообщений).
+  function getPeerNameFromHeader() {
+    const dialogsRoot = findDialogsRoot();
+    const historyFlow = findHistoryContainer();
+    const isInside = (element) => Boolean(
+      (dialogsRoot && dialogsRoot.contains(element)) || (historyFlow && historyFlow.contains(element))
+    );
+
+    const candidates = Array.from(document.querySelectorAll('.PeerTitle__title, [class*="ConvoHeader"] [class*="title"], [class*="header"] .PeerTitle__title'));
+    for (const element of candidates) {
+      if (!isVisible(element) || isInside(element)) continue;
+      const text = textOf(element);
+      if (text && text.length <= 120) return text;
+    }
+
+    const headerSelectors = ['[class*="ConvoHeader"]', '[class*="ChatHeader"]', '[class*="ConvoHistory__header"]'];
+    for (const selector of headerSelectors) {
+      let header = null;
+      try {
+        header = Array.from(document.querySelectorAll(selector)).find((element) => isVisible(element) && !isInside(element));
+      } catch (error) {
+        header = null;
+      }
+      if (!header) continue;
+      const titleElement = header.querySelector('.PeerTitle__title, [class*="title"]');
+      const text = titleElement ? textOf(titleElement) : '';
+      if (text && text.length <= 120) return text;
+    }
+    return '';
   }
 
   function resolveLastMessageAt(messages) {
@@ -695,9 +818,12 @@
 
     const historyContainer = findHistoryContainer();
     const historyState = await loadFullHistory(historyContainer);
-    const messages = collectMessages(historyContainer);
+    // Имя собеседника — из шапки открытого диалога.
+    const peerName = getPeerNameFromHeader() || item.name || '';
+    const messages = collectMessages(historyContainer, peerName);
     const incomingSignature = buildIncomingSignature(messages);
     const incomingCount = messages.filter((message) => message.outgoing !== true).length;
+    const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
 
     const clients = await getClients();
     const existing = clients.find((client) => client && client.peerId === item.peerId);
@@ -706,7 +832,7 @@
     if (existing && existing.status && existing.incomingSignature === incomingSignature) {
       await upsertClient({
         peerId: item.peerId,
-        name: item.name,
+        name: peerName || item.name,
         dialogUrl: item.url,
         lastSeenAt: Date.now(),
         history_complete: historyState.complete
@@ -716,7 +842,7 @@
 
     const analysis = (await requestAnalysis({
       peerId: item.peerId,
-      name: item.name,
+      name: peerName || item.name,
       dialogUrl: item.url,
       messages,
       history_complete: historyState.complete
@@ -726,7 +852,7 @@
     const storedMessages = messages.length > 200 ? messages.slice(-200) : messages;
     const record = {
       peerId: item.peerId,
-      name: item.name,
+      name: peerName || item.name,
       dialogUrl: item.url,
       messages: storedMessages,
       messagesCount: messages.length,
@@ -735,14 +861,18 @@
       history_complete: historyState.complete,
       historyIterations: historyState.iterations,
       lastMessageAt: resolveLastMessageAt(messages),
+      lastDirection: lastMessage ? (lastMessage.direction === 'outgoing' ? 'outgoing' : 'incoming') : null,
+      lastDaysAgo: lastMessage && Number.isFinite(Number(lastMessage.daysAgo)) ? Number(lastMessage.daysAgo) : null,
       analyzedAt: Date.now(),
       lastSeenAt: Date.now(),
       ...analysis
     };
     await upsertClient(record);
 
-    // Авто-перенос: ТОЛЬКО отказ с высокой уверенностью. Молчание и нейтральные ответы не трогаем.
-    if (context.autoMove && record.status === 'rejected' && Number(record.confidence) >= AUTO_MOVE_MIN_CONFIDENCE && !record.folderMoved) {
+    // Авто-перенос: ТОЛЬКО отказ с высокой уверенностью (включая «молчунов» старше 7 дней).
+    // Молчание до 7 дней и нейтральные ответы не трогаем.
+    const alreadyMoved = Boolean(existing && existing.folderMoved === true) || record.folderMoved === true;
+    if (context.autoMove && record.status === 'rejected' && Number(record.confidence) >= AUTO_MOVE_MIN_CONFIDENCE && !alreadyMoved) {
       const moveResult = await moveDialogToFolder(item, context.sourceFolder, context.rejectedFolder);
       await upsertClient({
         peerId: item.peerId,
@@ -750,7 +880,7 @@
         folderMovedAt: moveResult.moved ? Date.now() : null,
         folderMoveReason: moveResult.reason || ''
       });
-      console.log('[CRM Messenger] Перенос в папку отказавшихся:', item.name, moveResult);
+      console.log('[CRM Messenger] Перенос в папку отказавшихся:', peerName || item.name, moveResult);
     }
 
     return { skipped: false, client: record };

@@ -717,14 +717,43 @@ async function handleVerifyWebsitesRequest(message) {
 
 // ===== CRM: анализ переписки клиента (Gemini с автоматическим откатом на локальный анализатор) =====
 
+// Приводит сообщения к единому виду (direction + daysAgo), чтобы и Gemini, и локальный анализатор
+// видели одинаковые данные независимо от того, кто и как собрал переписку.
+function crmEnrichClientForAnalysis(client) {
+  const safeClient = client && typeof client === 'object' ? client : {};
+  const rawMessages = Array.isArray(safeClient.messages) ? safeClient.messages : [];
+  const messages = rawMessages.map((message) => {
+    if (!message || typeof message !== 'object') return message;
+    const direction = message.direction === 'outgoing' || message.outgoing === true ? 'outgoing' : 'incoming';
+    const daysAgoValue = Number(message.daysAgo);
+    const daysAgo = message.daysAgo === null || message.daysAgo === undefined || !Number.isFinite(daysAgoValue)
+      ? null
+      : Math.max(0, Math.floor(daysAgoValue));
+    return { ...message, direction, outgoing: direction === 'outgoing', daysAgo };
+  });
+  return { ...safeClient, messages };
+}
+
 async function handleCrmAnalyzeDialog(message) {
-  const client = message && message.client && typeof message.client === 'object' ? message.client : {};
+  const client = crmEnrichClientForAnalysis(message && message.client);
   const state = await chrome.storage.local.get({ crmSettings: {} });
   const settings = state.crmSettings && typeof state.crmSettings === 'object' ? state.crmSettings : {};
   const apiKey = String(settings.geminiApiKey || '').trim();
 
   if (typeof CrmAnalyzer === 'object' && CrmAnalyzer !== null && typeof CrmAnalyzer.analyzeDialog === 'function') {
     const analysis = await CrmAnalyzer.analyzeDialog(client, apiKey);
+    const lastMessage = Array.isArray(client.messages) && client.messages.length > 0
+      ? client.messages[client.messages.length - 1]
+      : null;
+    console.log('[CRM Analyzer] Анализ готов:', {
+      name: client.name || '',
+      source: analysis.source,
+      status: analysis.status,
+      score: analysis.score,
+      confidence: analysis.confidence,
+      lastDirection: lastMessage ? lastMessage.direction : null,
+      lastDaysAgo: lastMessage ? lastMessage.daysAgo : null
+    });
     return { analysis };
   }
 

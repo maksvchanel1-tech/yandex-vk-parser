@@ -37,6 +37,16 @@ function saveLeads(leads) {
   });
 }
 
+async function removeLead(lead, index) {
+  const currentLeads = await getLeads();
+  const matchIndex = lead.vkUrl
+    ? currentLeads.findIndex((item) => item.vkUrl === lead.vkUrl)
+    : index;
+  if (matchIndex < 0 || matchIndex >= currentLeads.length) return;
+  currentLeads.splice(matchIndex, 1);
+  await saveLeads(currentLeads);
+}
+
 function sendTabMessage(tabId, message) {
   return new Promise((resolve, reject) => {
     chrome.tabs.sendMessage(tabId, message, (response) => {
@@ -144,9 +154,27 @@ async function renderLeads() {
       });
       actions.append(writeButton);
     }
+
+    const deleteButton = document.createElement('button');
+    deleteButton.type = 'button';
+    deleteButton.className = 'lead-delete';
+    deleteButton.textContent = '✕';
+    deleteButton.title = 'Удалить компанию';
+    deleteButton.setAttribute('aria-label', 'Удалить компанию');
+    deleteButton.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      try {
+        await removeLead(lead, index);
+        await renderLeads();
+      } catch (error) {
+        setStatus('Не удалось удалить компанию');
+      }
+    });
+
     card.append(name);
     if (badge) card.append(badge);
     card.append(actions);
+    card.append(deleteButton);
     card.dataset.index = String(index);
     leadsElement.append(card);
   });
@@ -270,11 +298,7 @@ document.getElementById('clear').addEventListener('click', async () => {
 
 document.getElementById('checkVkBtn').addEventListener('click', async () => {
   try {
-    const state = await chrome.storage.local.get({ leads: [], vkChecking: false, vkCheckProgress: 0, vkCheckTotal: 0 });
-    if (state.vkChecking) {
-      setStatus(`Проверка ВК: ${state.vkCheckProgress || 0} из ${state.vkCheckTotal || 0}`);
-      return;
-    }
+    const state = await chrome.storage.local.get({ leads: [], vkChecking: false, vkCheckProgress: 0, vkCheckTotal: 0, vkCheckTabId: null });
     const leads = Array.isArray(state.leads)
       ? state.leads.map((lead) => ({ ...lead, vkChecked: lead.vkChecked === true }))
       : [];
@@ -306,7 +330,17 @@ document.getElementById('checkVkBtn').addEventListener('click', async () => {
       });
     });
 
-    await chrome.tabs.create({ url: lead.vkUrl, active: true });
+    let reusedTab = false;
+    if (state.vkChecking === true && state.vkCheckTabId) {
+      try {
+        await chrome.tabs.update(state.vkCheckTabId, { url: lead.vkUrl, active: true });
+        reusedTab = true;
+      } catch (error) {
+        reusedTab = false;
+      }
+    }
+
+    if (!reusedTab) await chrome.tabs.create({ url: lead.vkUrl, active: true });
     setStatus(`Проверка ВК: ${firstIndex + 1} из ${leads.length}`);
   } catch (error) {
     setStatus('Не удалось запустить проверку ВК');

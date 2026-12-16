@@ -295,6 +295,56 @@
     });
   }
 
+  function notifyCheckerActive() {
+    chrome.runtime.sendMessage({ action: 'VK_CHECKER_ACTIVE', url: window.location.href }, () => {
+      void chrome.runtime.lastError;
+    });
+  }
+
+  async function completeQueueStep(lead, result) {
+    let state = await chrome.storage.local.get({ vkChecking: false, leads: [], vkCheckProgress: 0, vkCheckTotal: 0 });
+    if (state.vkChecking !== true) return;
+
+    let leads = Array.isArray(state.leads) ? state.leads : [];
+    const currentLead = leads.find((item) => item.vkUrl === lead.vkUrl && item.vkChecked !== true);
+    if (currentLead) {
+      if (result.externalWebsite) {
+        console.warn('[VK Checker] УДАЛЯЮ группу, так как найден сайт:', result.externalWebsite);
+        leads = leads.filter((item) => item.vkUrl !== currentLead.vkUrl);
+        console.log('[VK Checker] Решение: удалил компанию, найден внешний сайт', { name: currentLead.name, website: result.externalWebsite });
+      } else {
+        currentLead.vkChecked = true;
+        currentLead.vkDescription = result.vkDescription || '';
+        currentLead.contactUrl = result.contactUrl || null;
+        console.log('[VK Checker] Решение: оставил компанию, сайт в описании и контактах не найден', currentLead.name);
+      }
+      await chrome.storage.local.set({ leads });
+    }
+
+    state = await chrome.storage.local.get({ vkChecking: false, leads: [], vkCheckProgress: 0, vkCheckTotal: 0 });
+    if (state.vkChecking !== true) return;
+    leads = Array.isArray(state.leads) ? state.leads : [];
+    let nextLead = leads.find((item) => item.vkChecked !== true);
+
+    // Группы без ссылки ВК не могут быть проверены: помечаем их проверенными, чтобы очередь не зависала.
+    while (nextLead && !nextLead.vkUrl) {
+      nextLead.vkChecked = true;
+      await chrome.storage.local.set({ leads });
+      nextLead = leads.find((item) => item.vkChecked !== true);
+    }
+
+    if (!nextLead) {
+      await chrome.storage.local.set({ vkChecking: false, vkCheckProgress: state.vkCheckTotal || state.vkCheckProgress || 0 });
+      sendCloseRequest();
+      return;
+    }
+
+    const nextProgress = Math.min((state.vkCheckProgress || 1) + 1, state.vkCheckTotal || leads.length);
+    await chrome.storage.local.set({ vkCheckProgress: nextProgress });
+    await pause(1500);
+    window.location.href = nextLead.vkUrl;
+  }
+
   async function processQueue() {
     const initialState = await chrome.storage.local.get({ vkChecking: false, leads: [] });
     if (initialState.vkChecking !== true) return;
@@ -310,47 +360,30 @@
       return;
     }
 
-    const detailsModal = await expandCommunityInfo();
-    const vkDescription = extractCommunityDescription();
-    const contactUrl = extractCommunityContact(lead.vkUrl, detailsModal);
-    console.log('[VK Checker] Описание сообщества (до 200 символов):', vkDescription);
-    const externalWebsite = findExternalWebsite();
-    console.log('[VK Checker] Итог проверки сайта:', externalWebsite ? `сайт найден: ${externalWebsite}` : 'сайт не найден');
+    notifyCheckerActive();
 
-    state = await chrome.storage.local.get({ vkChecking: false, leads: [] });
-    if (state.vkChecking !== true) return;
-    leads = Array.isArray(state.leads) ? state.leads : [];
+    const result = {
+      vkDescription: '',
+      contactUrl: null,
+      externalWebsite: null
+    };
 
-    const currentLead = leads.find((item) => item.vkUrl === lead.vkUrl && item.vkChecked !== true);
-    if (currentLead) {
-      if (externalWebsite) {
-        console.warn('[VK Checker] УДАЛЯЮ группу, так как найден сайт:', externalWebsite);
-        leads = leads.filter((item) => item.vkUrl !== currentLead.vkUrl);
-        console.log('[VK Checker] Решение: удалил компанию, найден внешний сайт', { name: currentLead.name, website: externalWebsite });
-      } else {
-        currentLead.vkChecked = true;
-        currentLead.vkDescription = vkDescription;
-        currentLead.contactUrl = contactUrl;
-        console.log('[VK Checker] Решение: оставил компанию, сайт в описании и контактах не найден', currentLead.name);
+    try {
+      const detailsModal = await expandCommunityInfo();
+      result.vkDescription = extractCommunityDescription();
+      result.contactUrl = extractCommunityContact(lead.vkUrl, detailsModal);
+      console.log('[VK Checker] Описание сообщества (до 200 символов):', result.vkDescription);
+      result.externalWebsite = findExternalWebsite();
+      console.log('[VK Checker] Итог проверки сайта:', result.externalWebsite ? `сайт найден: ${result.externalWebsite}` : 'сайт не найден');
+    } catch (error) {
+      console.error('[VK Checker] Ошибка проверки страницы сообщества, группа будет помечена как проверенная:', error);
+    } finally {
+      try {
+        await completeQueueStep(lead, result);
+      } catch (error) {
+        console.error('[VK Checker] Ошибка завершения шага очереди ВК:', error);
       }
-      await chrome.storage.local.set({ leads });
     }
-
-    state = await chrome.storage.local.get({ vkChecking: false, leads: [], vkCheckProgress: 0 });
-    if (state.vkChecking !== true) return;
-    leads = Array.isArray(state.leads) ? state.leads : [];
-    const nextLead = leads.find((item) => item.vkChecked !== true);
-
-    if (!nextLead) {
-      await chrome.storage.local.set({ vkChecking: false, vkCheckProgress: state.vkCheckTotal || state.vkCheckProgress || 0 });
-      sendCloseRequest();
-      return;
-    }
-
-    const nextProgress = Math.min((state.vkCheckProgress || 1) + 1, state.vkCheckTotal || leads.length);
-    await chrome.storage.local.set({ vkCheckProgress: nextProgress });
-    await pause(1500);
-    window.location.href = nextLead.vkUrl;
   }
 
   async function onPageReady() {

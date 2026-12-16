@@ -105,6 +105,200 @@ async function inspectOrganizationInBackgroundTab(url) {
   }
 }
 
+const VK_WATCHDOG_TIMEOUT_MS = 10000;
+const VK_TAB_URL_PATTERNS = ['https://vk.com/*', 'https://vk.ru/*'];
+let vkWatchdogTimerId = null;
+let vkWatchdogTabId = null;
+
+function isVkUrl(url) {
+  return /^https:\/\/vk\.(?:com|ru)(?:\/|$)/i.test(String(url || ''));
+}
+
+function normalizeVkUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '').toLowerCase();
+  } catch (error) {
+    return String(url || '').replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+function isSameVkUrl(firstUrl, secondUrl) {
+  if (!firstUrl || !secondUrl) return false;
+  return normalizeVkUrl(firstUrl) === normalizeVkUrl(secondUrl);
+}
+
+function stopVkWatchdog() {
+  if (vkWatchdogTimerId !== null) {
+    clearTimeout(vkWatchdogTimerId);
+    vkWatchdogTimerId = null;
+  }
+}
+
+function scheduleVkWatchdog() {
+  stopVkWatchdog();
+  vkWatchdogTimerId = setTimeout(() => {
+    vkWatchdogTimerId = null;
+    runVkWatchdog()
+      .catch((error) => {
+        console.error('[VK Watchdog] Ошибка предохранителя очереди ВК:', error);
+      })
+      .finally(() => {
+        refreshVkWatchdog().catch((error) => {
+          console.error('[VK Watchdog] Ошибка перезапуска предохранителя:', error);
+        });
+      });
+  }, VK_WATCHDOG_TIMEOUT_MS);
+}
+
+async function refreshVkWatchdog() {
+  const state = await chrome.storage.local.get({ vkChecking: false });
+  if (state.vkChecking === true) {
+    scheduleVkWatchdog();
+  } else {
+    stopVkWatchdog();
+  }
+}
+
+function rememberVkCheckerTab(tabId) {
+  if (!tabId || vkWatchdogTabId === tabId) return;
+  vkWatchdogTabId = tabId;
+  chrome.storage.local.set({ vkCheckTabId: tabId }).catch(() => null);
+}
+
+async function getVkCheckerTab() {
+  if (!vkWatchdogTabId) {
+    const state = await chrome.storage.local.get({ vkCheckTabId: null });
+    if (state.vkCheckTabId) vkWatchdogTabId = state.vkCheckTabId;
+  }
+
+  if (vkWatchdogTabId) {
+    try {
+      const tab = await chrome.tabs.get(vkWatchdogTabId);
+      if (tab) return tab;
+    } catch (error) {
+      vkWatchdogTabId = null;
+    }
+  }
+
+  const vkTabs = await chrome.tabs.query({ url: VK_TAB_URL_PATTERNS });
+  if (vkTabs.length === 0) return null;
+  const tab = vkTabs.find((item) => item.active) || vkTabs[vkTabs.length - 1];
+  rememberVkCheckerTab(tab.id);
+  return tab;
+}
+
+function leadsChangeIsProgress(change) {
+  const oldLeads = Array.isArray(change.oldValue) ? change.oldValue : [];
+  const newLeads = Array.isArray(change.newValue) ? change.newValue : [];
+  const newUncheckedUrls = new Set(newLeads
+    .filter((lead) => lead.vkChecked !== true)
+    .map((lead) => lead.vkUrl));
+  const newCheckedUrls = new Set(newLeads
+    .filter((lead) => lead.vkChecked === true)
+    .map((lead) => lead.vkUrl));
+  return oldLeads.some((lead) => lead.vkChecked !== true
+    && (newCheckedUrls.has(lead.vkUrl) || !newUncheckedUrls.has(lead.vkUrl)));
+}
+
+async function runVkWatchdog() {
+  const state = await chrome.storage.local.get({ vkChecking: false, leads: [], vkCheckProgress: 0, vkCheckTotal: 0 });
+  if (state.vkChecking !== true) {
+    stopVkWatchdog();
+    return;
+  }
+
+  const tab = await getVkCheckerTab();
+  const tabUrl = tab?.url || '';
+  const leads = Array.isArray(state.leads) ? state.leads : [];
+
+  const tabShowsCheckedLead = Boolean(tabUrl)
+    && leads.some((lead) => lead.vkChecked === true && isSameVkUrl(lead.vkUrl, tabUrl));
+  let leadToMark = leads.find((lead) => lead.vkChecked !== true && isSameVkUrl(lead.vkUrl, tabUrl));
+  if (!leadToMark && !tabShowsCheckedLead) {
+    leadToMark = leads.find((lead) => lead.vkChecked !== true);
+  }
+
+  if (leadToMark) {
+    console.warn('[VK Watchdog] Проверка ВК не продвинулась за 10 секунд, помечаю группу как проверенную:', leadToMark.name || leadToMark.vkUrl);
+    leadToMark.vkChecked = true;
+    await chrome.storage.local.set({ leads });
+  }
+
+  let nextLead = leads.find((lead) => lead.vkChecked !== true);
+  while (nextLead && !nextLead.vkUrl) {
+    nextLead.vkChecked = true;
+    await chrome.storage.local.set({ leads });
+    nextLead = leads.find((lead) => lead.vkChecked !== true);
+  }
+
+  if (!nextLead) {
+    await chrome.storage.local.set({ vkChecking: false, vkCheckProgress: state.vkCheckTotal || state.vkCheckProgress || 0 });
+    stopVkWatchdog();
+    if (tab?.id) await chrome.tabs.remove(tab.id).catch(() => null);
+    return;
+  }
+
+  const nextProgress = Math.min((state.vkCheckProgress || 1) + 1, state.vkCheckTotal || leads.length);
+  await chrome.storage.local.set({ vkCheckProgress: nextProgress });
+
+  if (tab?.id) {
+    await chrome.tabs.update(tab.id, { url: nextLead.vkUrl, active: true }).catch(() => null);
+  } else {
+    const createdTab = await chrome.tabs.create({ url: nextLead.vkUrl, active: true }).catch(() => null);
+    if (createdTab?.id) rememberVkCheckerTab(createdTab.id);
+  }
+  scheduleVkWatchdog();
+}
+
+async function handleVkTabActivity(tabId, changeInfo, tab) {
+  const state = await chrome.storage.local.get({ vkChecking: false, leads: [] });
+  if (state.vkChecking !== true) return;
+
+  const url = changeInfo.url || tab?.url || '';
+  if (!isVkUrl(url)) return;
+
+  const leads = Array.isArray(state.leads) ? state.leads : [];
+  const isQueueTab = leads.some((lead) => isSameVkUrl(lead.vkUrl, url));
+  if (!isQueueTab && vkWatchdogTabId !== tabId) return;
+
+  rememberVkCheckerTab(tabId);
+  scheduleVkWatchdog();
+}
+
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== 'local') return;
+  const isProgress = Boolean(changes.vkChecking)
+    || (Boolean(changes.vkCheckProgress) && changes.vkCheckProgress.newValue !== changes.vkCheckProgress.oldValue)
+    || (Boolean(changes.leads) && leadsChangeIsProgress(changes.leads));
+  if (!isProgress) return;
+  refreshVkWatchdog().catch((error) => {
+    console.error('[VK Watchdog] Ошибка обновления таймера:', error);
+  });
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (!changeInfo.url && changeInfo.status !== 'complete' && changeInfo.status !== 'loading') return;
+  handleVkTabActivity(tabId, changeInfo, tab).catch((error) => {
+    console.error('[VK Watchdog] Ошибка обработки обновления вкладки:', error);
+  });
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (vkWatchdogTabId !== tabId) return;
+  vkWatchdogTabId = null;
+  stopVkWatchdog();
+  chrome.storage.local.get({ vkChecking: false }, (state) => {
+    const updates = { vkCheckTabId: null };
+    if (state.vkChecking === true) updates.vkChecking = false;
+    chrome.storage.local.set(updates).catch(() => null);
+  });
+});
+
+refreshVkWatchdog().catch((error) => {
+  console.error('[VK Watchdog] Ошибка запуска предохранителя:', error);
+});
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.action === 'PARSE_ORG_CARD' && typeof message.url === 'string') {
     inspectOrganizationInBackgroundTab(message.url)
@@ -118,5 +312,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message?.action === 'CLOSE_VK_CHECKER_TAB' && sender.tab?.id) {
     chrome.tabs.remove(sender.tab.id);
+  }
+
+  if (message?.action === 'VK_CHECKER_ACTIVE' && sender.tab?.id) {
+    rememberVkCheckerTab(sender.tab.id);
+    scheduleVkWatchdog();
   }
 });

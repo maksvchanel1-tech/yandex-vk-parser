@@ -54,6 +54,7 @@
     #status { color: #5f6368; }
     #leads { display: grid; gap: 8px; max-height: 240px; overflow-y: auto; }
     .lead {
+      position: relative;
       padding: 10px;
       border: 1px solid #e0e2e6;
       border-radius: 8px;
@@ -61,7 +62,25 @@
     }
 
     .lead.visited { background: #e9eaec; color: #777; }
-    .lead-name { margin-bottom: 8px; font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
+    .lead-name { margin-bottom: 8px; padding-right: 22px; font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
+    .lead-delete {
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 20px;
+      height: 20px;
+      min-height: 0;
+      padding: 0;
+      border-radius: 50%;
+      background: transparent;
+      color: #5f6368;
+      font-size: 12px;
+      line-height: 1;
+    }
+    .lead-delete:hover { background: #fce8e6; color: #a50e0e; }
     .vk-checked-badge { display: inline-block; margin: 0 0 8px; padding: 4px 6px; border-radius: 5px; background: #e1f3e6; color: #18743b; font-size: 10px; font-weight: 700; }
     .lead-actions { display: flex; gap: 7px; }
     .database-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }

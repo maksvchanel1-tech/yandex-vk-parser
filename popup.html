@@ -118,9 +118,27 @@
     .site-badge.verified { background: #fce8e6; color: #a50e0e; }
     .lead-site-link { display: block; margin: 0 0 8px; color: #1a56c4; font-size: 11px; text-decoration: underline; word-break: break-all; }
     .lead-site-link:hover { text-decoration: none; }
+    .score-badge { display: inline-block; margin: 0 0 8px 6px; padding: 4px 6px; border-radius: 5px; font-size: 10px; font-weight: 700; white-space: nowrap; }
+    .score-badge.score-excellent { background: #d7f2e1; color: #0f6b31; }
+    .score-badge.score-high { background: #e1f3e6; color: #18743b; }
+    .score-badge.score-good { background: #e4eefb; color: #1a56c4; }
+    .score-badge.score-medium { background: #fff4d6; color: #8a5a00; }
+    .score-badge.score-low { background: #f1f3f4; color: #5f6368; }
+    .lead-stage { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 10px; color: #5f6368; }
+    .lead-stage select {
+      flex: 1;
+      min-width: 0;
+      padding: 4px 6px;
+      border: 1px solid #d4d7dc;
+      border-radius: 6px;
+      background: #fff;
+      color: #202124;
+      font: inherit;
+      font-size: 11px;
+    }
     .lead-actions { display: flex; gap: 7px; }
-    .database-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
-    .database-actions button { width: 100%; }
+    .database-actions { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-top: 10px; }
+    .database-actions button { width: 100%; padding: 8px 6px; font-size: 11px; line-height: 1.2; }
     .empty { padding: 14px 8px; color: #73777d; text-align: center; font-size: 12px; }
   </style>
 </head>
@@ -150,9 +168,11 @@
   <div id="leads" aria-live="polite"></div>
   <div class="database-actions">
     <button id="clear" type="button">Очистить базу</button>
+    <button id="exportCsv" type="button" title="Выгрузить всю базу с метриками ВК и Lead Score в CSV (UTF-8)">Экспорт CSV</button>
     <button id="checkVkBtn" class="primary" type="button">Проверить ВК</button>
   </div>
 
+  <script src="scoring.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

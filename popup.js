@@ -3,9 +3,85 @@ const nicheInput = document.getElementById('niche');
 const leadsElement = document.getElementById('leads');
 const countElement = document.getElementById('count');
 const statusElement = document.getElementById('status');
+const scoring = globalThis.VkLeadScoring || null;
 
 function setStatus(message) {
   statusElement.textContent = message;
+}
+
+function hasNumber(value) {
+  if (value === null || value === undefined || value === '') return false;
+  return Number.isFinite(Number(value));
+}
+
+function formatCount(value) {
+  if (!hasNumber(value)) return 'нет данных';
+  return Number(value).toLocaleString('ru-RU');
+}
+
+function getScoreBadgeClass(score) {
+  if (!hasNumber(score)) return 'score-low';
+  const value = Number(score);
+  if (value >= 85) return 'score-excellent';
+  if (value >= 70) return 'score-high';
+  if (value >= 50) return 'score-good';
+  if (value >= 30) return 'score-medium';
+  return 'score-low';
+}
+
+function buildScoreTooltip(lead, scoreResult) {
+  const activity = lead.activityMetrics || {};
+  const membersText = hasNumber(lead.membersCount)
+    ? `${formatCount(lead.membersCount)} подписчиков${lead.audienceSegment ? ` (${lead.audienceSegment})` : ''}`
+    : 'подписчики: нет данных';
+  const ratingText = hasNumber(lead.rating)
+    ? `${Number(lead.rating).toFixed(1)}${hasNumber(lead.reviewsCount) ? ` (${formatCount(lead.reviewsCount)} отз.)` : ' (отзывы: нет данных)'}`
+    : 'рейтинг ВК: нет данных';
+  const erText = hasNumber(activity.medianER) ? `${Number(activity.medianER).toFixed(2)}%` : 'нет данных';
+
+  return [
+    `Lead Score: ${scoreResult.score} из 100 — ${scoreResult.tier}`,
+    `Подписчики: ${membersText}`,
+    `Рейтинг ВК: ${ratingText}`,
+    `ER постов (медиана): ${erText}`,
+    `Полнота данных: ${scoreResult.confidence}%`,
+    'Условная оценка перспективности, не статистическая вероятность заказа'
+  ].join('\n');
+}
+
+function getLeadScore(lead) {
+  if (scoring && typeof scoring.calculateLeadScore === 'function') {
+    return scoring.calculateLeadScore(lead);
+  }
+  return null;
+}
+
+function normalizeLeadStage(lead) {
+  if (scoring && typeof scoring.normalizeCrmHistory === 'function') {
+    return scoring.normalizeCrmHistory(lead);
+  }
+  const crmHistory = lead.crmHistory && typeof lead.crmHistory === 'object' ? lead.crmHistory : {};
+  return {
+    stage: crmHistory.stage || (lead.vkChecked === true ? 'checked' : 'found'),
+    contactedAt: crmHistory.contactedAt || null,
+    updatedAt: crmHistory.updatedAt || Date.now(),
+    featuresSnapshot: crmHistory.featuresSnapshot || null
+  };
+}
+
+function getStageOptions() {
+  if (scoring && Array.isArray(scoring.LEAD_STAGES) && scoring.STAGE_LABELS) {
+    return scoring.LEAD_STAGES.map((stage) => ({ value: stage, label: scoring.STAGE_LABELS[stage] || stage }));
+  }
+  return [
+    { value: 'found', label: 'Найдена' },
+    { value: 'checked', label: 'Проверена' },
+    { value: 'contacted', label: 'Написал' },
+    { value: 'replied', label: 'Ответили' },
+    { value: 'interested', label: 'Интерес' },
+    { value: 'quoted', label: 'Озвучил цену' },
+    { value: 'ordered', label: 'Заказали' }
+  ];
 }
 
 function getLeads() {
@@ -14,9 +90,16 @@ function getLeads() {
       const leads = Array.isArray(result.leads) ? result.leads : [];
       let migrated = false;
       const normalizedLeads = leads.map((lead) => {
-        if (typeof lead.vkChecked === 'boolean') return lead;
-        migrated = true;
-        return { ...lead, vkChecked: false };
+        let nextLead = lead;
+        if (typeof nextLead.vkChecked !== 'boolean') {
+          migrated = true;
+          nextLead = { ...nextLead, vkChecked: false };
+        }
+        if (!nextLead.crmHistory || typeof nextLead.crmHistory !== 'object') {
+          migrated = true;
+          nextLead = { ...nextLead, crmHistory: normalizeLeadStage(nextLead) };
+        }
+        return nextLead;
       });
 
       if (migrated) chrome.storage.local.set({ leads: normalizedLeads });
@@ -182,6 +265,15 @@ async function renderLeads() {
       badge.textContent = siteStatusInfo.label;
     }
 
+    let scoreBadge = null;
+    const scoreResult = lead.vkChecked === true ? (getLeadScore(lead) || lead.leadScore) : null;
+    if (scoreResult && hasNumber(scoreResult.score)) {
+      scoreBadge = document.createElement('span');
+      scoreBadge.className = `score-badge ${getScoreBadgeClass(scoreResult.score)}`;
+      scoreBadge.textContent = `Score: ${scoreResult.score} (${scoreResult.tier})`;
+      scoreBadge.title = buildScoreTooltip(lead, scoreResult);
+    }
+
     let siteLink = null;
     if (lead.vkChecked === true && lead.detectedSiteUrl && siteStatusInfo && siteStatusInfo.badgeClass !== 'no-website') {
       siteLink = document.createElement('a');
@@ -250,6 +342,17 @@ async function renderLeads() {
           const current = latestLeads.find((item) => item.vkUrl === lead.vkUrl);
           if (current) {
             current.visited = true;
+            // Фиксируем касание: этап «Написал» + снимок признаков для будущей статистики.
+            if (scoring && typeof scoring.updateCrmStage === 'function') {
+              current.crmHistory = scoring.updateCrmStage(current, 'contacted', { contacted: true, snapshot: true });
+            } else {
+              current.crmHistory = {
+                ...normalizeLeadStage(current),
+                stage: 'contacted',
+                contactedAt: Date.now(),
+                updatedAt: Date.now()
+              };
+            }
             await saveLeads(latestLeads);
             await renderLeads();
           }
@@ -292,10 +395,56 @@ async function renderLeads() {
       }
     });
 
+    const stageWrapper = document.createElement('div');
+    stageWrapper.className = 'lead-stage';
+    const stageLabel = document.createElement('span');
+    stageLabel.textContent = 'Этап:';
+    const stageSelect = document.createElement('select');
+    stageSelect.title = 'Этап воронки — используется для будущей статистики по касаниям';
+    const stageOptions = getStageOptions();
+    const currentStage = normalizeLeadStage(lead).stage;
+    stageOptions.forEach((optionInfo) => {
+      const option = document.createElement('option');
+      option.value = optionInfo.value;
+      option.textContent = optionInfo.label;
+      if (optionInfo.value === currentStage) option.selected = true;
+      stageSelect.append(option);
+    });
+    stageSelect.addEventListener('change', async (event) => {
+      event.stopPropagation();
+      try {
+        const currentLeads = await getLeads();
+        const current = currentLeads.find((item) => item.vkUrl === lead.vkUrl);
+        if (!current) return;
+        const nextStage = stageSelect.value;
+        const isContacted = nextStage === 'contacted' && !(current.crmHistory && current.crmHistory.contactedAt);
+        if (scoring && typeof scoring.updateCrmStage === 'function') {
+          current.crmHistory = scoring.updateCrmStage(current, nextStage, { contacted: isContacted, snapshot: true });
+        } else {
+          current.crmHistory = {
+            ...normalizeLeadStage(current),
+            stage: nextStage,
+            contactedAt: isContacted ? Date.now() : (current.crmHistory ? current.crmHistory.contactedAt : null),
+            updatedAt: Date.now()
+          };
+        }
+        await saveLeads(currentLeads);
+        const label = stageOptions.find((item) => item.value === nextStage);
+        setStatus(`Этап обновлён: ${label ? label.label : nextStage}`);
+        await renderLeads();
+      } catch (error) {
+        setStatus('Не удалось обновить этап');
+      }
+    });
+    stageWrapper.append(stageLabel);
+    stageWrapper.append(stageSelect);
+
     card.append(name);
     if (badge) card.append(badge);
+    if (scoreBadge) card.append(scoreBadge);
     if (siteLink) card.append(siteLink);
     card.append(actions);
+    card.append(stageWrapper);
     card.append(deleteButton);
     card.append(recheckButton);
     card.dataset.index = String(index);
@@ -331,6 +480,91 @@ function extractBusinessDirection(description) {
   const matchedRule = directionRules.find(([pattern]) => pattern.test(informativeText));
   return matchedRule ? matchedRule[1] : '';
 }
+
+const CSV_SITE_STATUS_LABELS = {
+  no_website: 'Сайта нет',
+  uncertain: 'Спорный сайт',
+  verified_website: 'Сайт есть'
+};
+
+function escapeCsvValue(value) {
+  const text = value === null || value === undefined ? '' : String(value);
+  return `"${text.replace(/"/g, '""').replace(/\r?\n/g, ' ')}"`;
+}
+
+function getStageLabel(stage) {
+  const option = getStageOptions().find((item) => item.value === stage);
+  return option ? option.label : (stage || '');
+}
+
+async function exportLeadsToCsv() {
+  const leads = await getLeads();
+  if (leads.length === 0) {
+    setStatus('Нет данных для экспорта');
+    return;
+  }
+
+  const headers = [
+    'Название',
+    'VK URL',
+    'Контакт',
+    'Статус сайта',
+    'Подписчики',
+    'Рейтинг',
+    'Отзывы',
+    'ER%',
+    'Lead Score',
+    'Этап воронки'
+  ];
+
+  const rows = leads.map((lead) => {
+    const activity = lead.activityMetrics || {};
+    const contactability = lead.contactability || {};
+    const score = lead.vkChecked === true ? getLeadScore(lead) : null;
+    const er = hasNumber(activity.medianER) ? activity.medianER : (hasNumber(lead.medianER) ? lead.medianER : null);
+    const stage = normalizeLeadStage(lead).stage;
+    return [
+      lead.name || '',
+      lead.vkUrl || '',
+      lead.contactUrl || contactability.contactUrl || '',
+      CSV_SITE_STATUS_LABELS[lead.siteStatus] || lead.siteStatus || '',
+      hasNumber(lead.membersCount) ? lead.membersCount : '',
+      hasNumber(lead.rating) ? lead.rating : '',
+      hasNumber(lead.reviewsCount) ? lead.reviewsCount : '',
+      hasNumber(er) ? er : '',
+      score && hasNumber(score.score) ? score.score : '',
+      getStageLabel(stage)
+    ];
+  });
+
+  const csvLines = [headers, ...rows].map((row) => row.map(escapeCsvValue).join(';'));
+  const csvContent = `\uFEFF${csvLines.join('\r\n')}`;
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const now = new Date();
+  const stamp = [
+    now.getFullYear(),
+    String(now.getMonth() + 1).padStart(2, '0'),
+    String(now.getDate()).padStart(2, '0')
+  ].join('-');
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `vk-leads-${stamp}.csv`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  setStatus(`Экспорт CSV: ${leads.length} строк`);
+}
+
+document.getElementById('exportCsv').addEventListener('click', async () => {
+  try {
+    await exportLeadsToCsv();
+  } catch (error) {
+    console.error('Не удалось экспортировать CSV', error);
+    setStatus('Не удалось экспортировать CSV');
+  }
+});
 
 document.getElementById('start').addEventListener('click', async () => {
   const city = cityInput.value.trim();

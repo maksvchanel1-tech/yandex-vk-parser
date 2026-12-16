@@ -59,6 +59,17 @@ function sendTabMessage(tabId, message) {
   });
 }
 
+function getSiteStatusBadge(lead) {
+  if (lead.vkChecked !== true) return null;
+  if (lead.siteStatus === 'verified_website') {
+    return { label: 'Обнаружен сайт', badgeClass: 'verified' };
+  }
+  if (lead.siteStatus === 'uncertain') {
+    return { label: 'Спорный сайт', badgeClass: 'uncertain' };
+  }
+  return { label: 'ВК проверен (сайта нет)', badgeClass: 'no-website' };
+}
+
 async function renderLeads() {
   const leads = await getLeads();
   leadsElement.replaceChildren();
@@ -81,10 +92,22 @@ async function renderLeads() {
     name.textContent = lead.name || 'Компания без названия';
 
     let badge = null;
-    if (lead.vkChecked === true) {
+    const siteStatusInfo = getSiteStatusBadge(lead);
+    if (siteStatusInfo) {
       badge = document.createElement('span');
-      badge.className = 'vk-checked-badge';
-      badge.textContent = 'ВК проверен (сайта нет)';
+      badge.className = `site-badge ${siteStatusInfo.badgeClass}`;
+      badge.textContent = siteStatusInfo.label;
+    }
+
+    let siteLink = null;
+    if (lead.vkChecked === true && lead.detectedSiteUrl && siteStatusInfo && siteStatusInfo.badgeClass !== 'no-website') {
+      siteLink = document.createElement('a');
+      siteLink.className = 'lead-site-link';
+      siteLink.href = lead.detectedSiteUrl;
+      siteLink.target = '_blank';
+      siteLink.rel = 'noopener noreferrer';
+      siteLink.textContent = String(lead.detectedSiteUrl).replace(/^https?:\/\//i, '');
+      siteLink.title = `Открыть для ручной проверки: ${lead.detectedSiteUrl}`;
     }
 
     const actions = document.createElement('div');
@@ -173,6 +196,7 @@ async function renderLeads() {
 
     card.append(name);
     if (badge) card.append(badge);
+    if (siteLink) card.append(siteLink);
     card.append(actions);
     card.append(deleteButton);
     card.dataset.index = String(index);

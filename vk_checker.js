@@ -175,7 +175,7 @@
     return null;
   }
 
-  function extractCommunityDescription() {
+  function extractCommunityDescription(maxLength = 200) {
     const roots = [...new Set([...getCommunityInfoRoots(), ...getVisibleInfoModals()])];
     const sourceText = roots
       .map((root) => root.innerText || '')
@@ -188,7 +188,7 @@
         && !/^\+?[\d\s().-]{7,}$/.test(line))
       .filter(Boolean);
 
-    return cleanedLines.join(' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+    return cleanedLines.join(' ').replace(/\s+/g, ' ').trim().slice(0, maxLength);
   }
 
   function extractCommunityContact(vkUrl, modal) {
@@ -238,6 +238,166 @@
 
     console.log('[VK Checker] В секции «Контакты» не найден профиль человека');
     return null;
+  }
+
+  function normalizePhoneToTenDigits(rawValue) {
+    const digits = String(rawValue || '').replace(/\D+/g, '');
+    if (digits.length < 10) return '';
+    return digits.slice(-10);
+  }
+
+  function extractPhonesFromText(text) {
+    const phones = new Set();
+    const pattern = /(?<!\d)(?:\+?7|8)?[\s(.-]*\d{3}[\s).-]*\d{3}[\s.-]*\d{2}[\s.-]*\d{2}(?!\d)/g;
+    const matches = String(text || '').match(pattern) || [];
+    matches.forEach((match) => {
+      const phone = normalizePhoneToTenDigits(match);
+      if (phone.length === 10) phones.add(phone);
+    });
+    return Array.from(phones);
+  }
+
+  function findTextByLabel(roots, labelPattern) {
+    for (const root of roots) {
+      const elements = Array.from(root.querySelectorAll('*'));
+      for (const element of elements) {
+        const text = (element.innerText || '').trim();
+        if (!text || text.length > 300) continue;
+        if (!labelPattern.test(text)) continue;
+        const container = element.parentElement;
+        const containerText = container ? (container.innerText || '').trim() : '';
+        if (containerText && containerText.length <= 400) return containerText;
+        return text;
+      }
+    }
+    return '';
+  }
+
+  function extractCommunityPhone(roots) {
+    const labeledText = findTextByLabel(roots, /^телефон/i);
+    const labeledPhones = extractPhonesFromText(labeledText);
+    if (labeledPhones.length > 0) return labeledPhones[0];
+    const sourceText = roots.map((root) => root.innerText || '').join('\n');
+    return extractPhonesFromText(sourceText)[0] || '';
+  }
+
+  function extractCommunityAddress(roots) {
+    const labeledText = findTextByLabel(roots, /^адрес/i);
+    if (!labeledText) return '';
+    const value = labeledText
+      .replace(/^[\s\S]*?адрес\w*\s*:?\s*/i, '')
+      .split(/\n(?=\s*(?:телефон|сайт|время|график|e-mail|email|контакты|ссылки|о себе)\b)/i)[0]
+      .replace(/\s+/g, ' ')
+      .trim();
+    return value.slice(0, 200);
+  }
+
+  function extractCommunityName() {
+    const selectors = [
+      '[class*="CommunityHeader"] h1',
+      'h1[class*="CommunityHeader"]',
+      'h1[class*="community_header"]',
+      'h1.page_name',
+      '.page_name',
+      '#page_info_wrap h1',
+      'h1'
+    ];
+    for (const selector of selectors) {
+      const element = document.querySelector(selector);
+      if (!element) continue;
+      const text = (element.innerText || element.textContent || '').replace(/\s+/g, ' ').trim();
+      if (text) return text.slice(0, 200);
+    }
+    const title = (document.title || '')
+      .replace(/\s*[|—–-]\s*вконтакте.*$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return title.slice(0, 200);
+  }
+
+  function extractAwayTarget(parsedUrl) {
+    let target = parsedUrl.searchParams.get('to') || '';
+    if (!target) return '';
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const decoded = decodeURIComponent(target);
+        if (decoded === target) break;
+        target = decoded;
+      } catch (error) {
+        break;
+      }
+    }
+    return target;
+  }
+
+  function normalizeCandidateUrl(rawValue) {
+    let value = String(rawValue || '').trim();
+    if (!value) return '';
+    value = value.replace(/[.,;:!?)\]»"']+$/, '');
+    if (value.startsWith('//')) value = `https:${value}`;
+    else if (!/^https?:\/\//i.test(value)) value = `https://${value}`;
+    try {
+      const parsed = new URL(value);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+      if (/\/away\.php$/i.test(parsed.pathname)) return '';
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+      if (!/^[a-z0-9.-]+\.[a-z0-9-]{2,}$/i.test(host)) return '';
+      const path = parsed.pathname.replace(/\/+$/, '');
+      return `${parsed.protocol}//${host}${path}${parsed.search}`;
+    } catch (error) {
+      return '';
+    }
+  }
+
+  function collectCandidateLinks(roots, descriptionText) {
+    const candidates = [];
+    const addCandidate = (rawUrl) => {
+      if (candidates.length >= 3) return;
+      const normalized = normalizeCandidateUrl(rawUrl);
+      if (!normalized || candidates.includes(normalized)) return;
+      candidates.push(normalized);
+    };
+
+    const anchors = [...new Set(roots.flatMap((root) => Array.from(root.querySelectorAll('a[href]'))))]
+      .filter((link) => !link.closest(wallSelector));
+    for (const link of anchors) {
+      if (candidates.length >= 3) break;
+      try {
+        const parsed = new URL(link.href, window.location.href);
+        if (/\/away\.php$/i.test(parsed.pathname)) {
+          addCandidate(extractAwayTarget(parsed));
+          continue;
+        }
+        const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+        if (host === 'vk.com' || host === 'vk.ru' || host.endsWith('.vk.com') || host.endsWith('.vk.ru')) continue;
+        if (/\/(?:album|photo|video|wall|topic|board|market|app|im)(?:\/|$)/i.test(parsed.pathname)) continue;
+        addCandidate(parsed.href);
+      } catch (error) {
+        continue;
+      }
+    }
+
+    const textPattern = /(?:https?:\/\/|www\.)[^\s<>"'«»()]+|(?<![\w@./-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:ru|рф|com|net|org|shop|store|online|site|pro|su|io|me|ws|info|biz|kz|by|ua)(?:\/[^\s<>"'«»()]*)?/gi;
+    const textMatches = String(descriptionText || '').match(textPattern) || [];
+    for (const match of textMatches) {
+      if (candidates.length >= 3) break;
+      addCandidate(match);
+    }
+
+    return candidates;
+  }
+
+  function verifyWebsites(payload) {
+    return new Promise((resolve) => {
+      chrome.runtime.sendMessage(payload, (response) => {
+        if (chrome.runtime.lastError) {
+          console.warn('[VK Checker] Ошибка запроса проверки сайтов:', chrome.runtime.lastError.message);
+          resolve(null);
+          return;
+        }
+        resolve(response || null);
+      });
+    });
   }
 
   function urlMatchesTarget(currentUrl, targetUrl) {
@@ -327,16 +487,12 @@
     let leads = Array.isArray(state.leads) ? state.leads : [];
     const currentLead = leads.find((item) => item.vkUrl === lead.vkUrl && item.vkChecked !== true);
     if (currentLead) {
-      if (result.externalWebsite) {
-        console.warn('[VK Checker] УДАЛЯЮ группу, так как найден сайт:', result.externalWebsite);
-        leads = leads.filter((item) => item.vkUrl !== currentLead.vkUrl);
-        console.log('[VK Checker] Решение: удалил компанию, найден внешний сайт', { name: currentLead.name, website: result.externalWebsite });
-      } else {
-        currentLead.vkChecked = true;
-        currentLead.vkDescription = result.vkDescription || '';
-        currentLead.contactUrl = result.contactUrl || null;
-        console.log('[VK Checker] Решение: оставил компанию, сайт в описании и контактах не найден', currentLead.name);
-      }
+      currentLead.vkChecked = true;
+      currentLead.siteStatus = result.siteStatus || 'no_website';
+      currentLead.detectedSiteUrl = result.detectedSiteUrl || '';
+      currentLead.vkDescription = result.vkDescription || '';
+      currentLead.contactUrl = result.contactUrl || null;
+      console.log('[VK Checker] Решение: компания остаётся в базе, статус сайта:', currentLead.siteStatus, currentLead.detectedSiteUrl || 'ссылка не найдена', '|', currentLead.name);
       await chrome.storage.local.set({ leads });
     }
 
@@ -348,6 +504,7 @@
     // Группы без ссылки ВК не могут быть проверены: помечаем их проверенными, чтобы очередь не зависала.
     while (nextLead && !nextLead.vkUrl) {
       nextLead.vkChecked = true;
+      if (!nextLead.siteStatus) nextLead.siteStatus = 'uncertain';
       await chrome.storage.local.set({ leads });
       nextLead = leads.find((item) => item.vkChecked !== true);
     }
@@ -384,16 +541,55 @@
     const result = {
       vkDescription: '',
       contactUrl: null,
-      externalWebsite: null
+      siteStatus: 'no_website',
+      detectedSiteUrl: ''
     };
 
     try {
       const detailsModal = await expandCommunityInfo();
+      const infoRoots = [...new Set([...getCommunityInfoRoots(), ...(detailsModal ? [detailsModal] : [])])];
       result.vkDescription = extractCommunityDescription();
       result.contactUrl = extractCommunityContact(lead.vkUrl, detailsModal);
-      console.log('[VK Checker] Описание сообщества (до 200 символов):', result.vkDescription);
-      result.externalWebsite = findExternalWebsite();
-      console.log('[VK Checker] Итог проверки сайта:', result.externalWebsite ? `сайт найден: ${result.externalWebsite}` : 'сайт не найден');
+
+      const vkName = extractCommunityName();
+      const vkPhone = extractCommunityPhone(infoRoots);
+      const vkAddress = extractCommunityAddress(infoRoots);
+      const candidates = collectCandidateLinks(infoRoots, extractCommunityDescription(4000));
+      console.log('[VK Checker] Данные сообщества для сверки:', { vkName, vkPhone, vkAddress, vkDescription: result.vkDescription });
+      console.log('[VK Checker] Ссылки-кандидаты (до 3):', candidates);
+
+      const leadState = await chrome.storage.local.get({ leads: [] });
+      const currentLeads = Array.isArray(leadState.leads) ? leadState.leads : [];
+      const leadIndex = currentLeads.findIndex((item) => item.vkUrl === lead.vkUrl);
+
+      notifyCheckerActive();
+      const heartbeatId = setInterval(notifyCheckerActive, 4000);
+      let verification = null;
+      try {
+        verification = await verifyWebsites({
+          action: 'VERIFY_WEBSITES',
+          leadIndex: leadIndex >= 0 ? leadIndex : 0,
+          vkData: {
+            vkName,
+            vkPhone,
+            vkAddress,
+            vkDescription: result.vkDescription,
+            vkUrl: lead.vkUrl,
+            vkContactUrl: result.contactUrl || ''
+          },
+          candidates
+        });
+      } finally {
+        clearInterval(heartbeatId);
+      }
+
+      if (verification && typeof verification.siteStatus === 'string') {
+        result.siteStatus = verification.siteStatus;
+        result.detectedSiteUrl = verification.detectedSiteUrl || '';
+      } else {
+        result.siteStatus = candidates.length > 0 ? 'uncertain' : 'no_website';
+      }
+      console.log('[VK Checker] Итог проверки сайта:', result.siteStatus, result.detectedSiteUrl);
     } catch (error) {
       console.error('[VK Checker] Ошибка проверки страницы сообщества, группа будет помечена как проверенная:', error);
     } finally {

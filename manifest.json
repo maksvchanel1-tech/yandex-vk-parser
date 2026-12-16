@@ -11,7 +11,9 @@
   "host_permissions": [
     "https://yandex.ru/maps/*",
     "https://vk.com/*",
-    "https://vk.ru/*"
+    "https://vk.ru/*",
+    "http://*/*",
+    "https://*/*"
   ],
   "content_scripts": [
     {

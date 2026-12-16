@@ -311,7 +311,8 @@ const BLOCKED_SITE_DOMAINS = new Set([
   't.me', 'telegram.me', 'telegram.org', 'ok.ru', 'instagram.com', 'youtube.com', 'youtu.be',
   'tiktok.com', 'dzen.ru', 'wa.me', 'whatsapp.com', 'viber.com', 'taplink.cc', 'taplink.ru',
   'linktr.ee', 'mssg.me', 'hipolink.me', 'yandex.ru', '2gis.ru', 'google.com', 'zoon.ru',
-  'profi.ru', 'yclients.com', 'dikidi.net', 'max.ru', 'web.max.ru', 'gosuslugi.ru', 'knd.gov.ru'
+  'profi.ru', 'yclients.com', 'dikidi.net', 'max.ru', 'web.max.ru', 'gosuslugi.ru', 'knd.gov.ru',
+  'mail.ru', 'bk.ru', 'inbox.ru', 'list.ru', 'gmail.com', 'ya.ru'
 ]);
 
 const FREE_PLATFORM_DOMAINS = new Set([

@@ -26,7 +26,12 @@
     'max.ru',
     'web.max.ru',
     'gosuslugi.ru',
-    'knd.gov.ru'
+    'knd.gov.ru',
+    'bk.ru',
+    'inbox.ru',
+    'list.ru',
+    'gmail.com',
+    'ya.ru'
   ];
   const wallSelector = '#wall, [id*="wall"], [class*="wall"]';
 

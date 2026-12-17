@@ -22,8 +22,6 @@
   let pendingMoveToRejected = [];
   // Защита от повторного/параллельного запуска массового переноса и переанализа.
   let transferInProgress = false;
-  // Диалоги, уже архивированные в этом запуске (защита от повторного нажатия «Архивировать»).
-  const archivedDialogPeerIds = new Set();
 
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -762,12 +760,6 @@
     'input[aria-label*="Поиск" i]'
   ];
   const STAGE2_CLIENT_TIMEOUT_MS = 60000;
-  // Автоматическое архивирование после переноса в папку отказавшихся:
-  // кнопка «Архивировать» в штатном меню действий диалога ВКонтакте.
-  const ARCHIVE_MENU_ITEM_SELECTOR = 'button[data-testid="vkme_convo_action_archive"]';
-  const ARCHIVE_MENU_TIMEOUT_MS = 3000;
-  const ARCHIVE_CONFIRM_TIMEOUT_MS = 6000;
-  const ARCHIVE_CLIENT_TIMEOUT_MS = 15000;
 
   // Элемент списка диалогов по peerId (разметка VK Messenger: .ConvoListItem[data-peer-id]).
   function findDialogListItem(peerId) {
@@ -1845,24 +1837,6 @@
             folderMoveReason: ''
           });
         }
-        // Автоматическое архивирование: изолировано от основного цикла и не может его прервать.
-        // Проверка папки и архивирование идут внутри archiveDialogAfterMove с общим дедлайном.
-        // При ошибке/таймауте архивирования обработка остальных клиентов продолжается.
-        try {
-          await setScanState({
-            currentPeerId: String(client.peerId || targetPeerId),
-            currentName: client.name || verification.headerName,
-            message: `Этап 2/2: Архивирую диалог: ${client.name || targetPeerId}`
-          });
-          await archiveDialogAfterMove(client, targetPeerId, client.name || verification.headerName, folderName);
-        } catch (error) {
-          console.warn('[CRM Messenger] Ошибка шага архивирования (перенос продолжается):', client.name || targetPeerId, error);
-          try {
-            closeContextMenu();
-          } catch (innerError) {
-            // пропускаем
-          }
-        }
       } else {
         failed += 1;
         failedClients.push(client);
@@ -2042,275 +2016,6 @@
       reason: addedToRejected && removedFromSource ? '' : 'checkbox-not-applied'
     };
   }
-  // ===== 3.1. Автоматическое архивирование диалога после переноса в папку отказавшихся =====
-
-  // Видимые и доступные кнопки «Архивировать» в открытом меню действий диалога.
-  function getVisibleArchiveMenuItems() {
-    return Array.from(document.querySelectorAll(ARCHIVE_MENU_ITEM_SELECTOR))
-      .filter((element) => Boolean(element) && element.isConnected && isVisible(element)
-        && element.disabled !== true
-        && element.getAttribute('aria-disabled') !== 'true');
-  }
-
-  // Проверяет, что открытое меню действий относится именно к нужному (текущему) диалогу:
-  // кнопка не принадлежит чужому элементу списка, в адресной строке открыт тот же peerId,
-  // а если URL не подтверждает диалог — имя в шапке открытого диалога совпадает с ожидаемым.
-  function isArchiveMenuForDialog(archiveItem, peerId, name) {
-    if (!archiveItem || !archiveItem.isConnected || !isVisible(archiveItem)) return false;
-    const id = String(peerId || '').trim();
-    const owner = archiveItem.closest('[data-peer-id]');
-    if (owner) {
-      const ownerPeerId = String(owner.getAttribute('data-peer-id') || '').trim();
-      if (!id || !ownerPeerId || ownerPeerId !== id) return false;
-    }
-    const urlPeerId = getCurrentDialogPeerIdFromUrl();
-    if (urlPeerId) return Boolean(id) && urlPeerId === id;
-    const expectedName = normalizeName(name);
-    const headerName = normalizeName(getPeerNameFromHeader());
-    return Boolean(expectedName) && Boolean(headerName) && expectedName === headerName;
-  }
-
-  // Признак исчерпания общего лимита времени на шаг архивирования одного клиента.
-  function isArchiveDeadlinePassed(archiveContext) {
-    return Boolean(archiveContext && Number(archiveContext.deadline) && Date.now() >= Number(archiveContext.deadline));
-  }
-
-  // Открывает меню действий диалога (пункт списка с точным peerId, затем кнопка «...» в шапке)
-  // и ждёт появления кнопки «Архивировать» именно этого диалога. Все ожидания ограничены
-  // общим дедлайном archiveContext: после его истечения функция сразу завершается.
-  async function openArchiveMenuForDialog(peerId, name, archiveContext) {
-    const id = String(peerId || '').trim();
-    if (!id) return null;
-    const waitForArchiveItem = async () => {
-      const attempts = Math.max(1, Math.round(ARCHIVE_MENU_TIMEOUT_MS / 200));
-      for (let attempt = 0; attempt < attempts; attempt += 1) {
-        if (isArchiveDeadlinePassed(archiveContext)) return null;
-        const items = getVisibleArchiveMenuItems();
-        const own = items.find((item) => isArchiveMenuForDialog(item, id, name));
-        if (own) return own;
-        await pause(200);
-      }
-      return null;
-    };
-
-    let listItem = findExactPeerDialogElement(id) || findDialogListItem(id);
-    if (listItem && listItem.isConnected) {
-      try {
-        listItem.scrollIntoView({ block: 'center' });
-      } catch (error) {
-        // пропускаем
-      }
-      await pause(200);
-      const freshItem = findExactPeerDialogElement(id) || (listItem.isConnected ? listItem : null);
-      if (freshItem) {
-        try {
-          await openMenuForListItem(freshItem);
-        } catch (error) {
-          // пробуем запасной вариант — кнопку в шапке
-        }
-        const item = await waitForArchiveItem();
-        if (item) return item;
-        closeContextMenu();
-        await pause(200);
-      }
-    }
-    if (isArchiveDeadlinePassed(archiveContext)) return null;
-
-    // Резерв: только кнопки меню действий диалога в шапке (без глобальных кнопок «Ещё»/«Меню»).
-    const headerButtons = Array.from(document.querySelectorAll('button[aria-label], [role="button"][aria-label]'))
-      .filter((element) => isVisible(element)
-        && !element.closest('[data-peer-id]')
-        && /действия с чатом|действия с диалогом|действия в чате|^действия$|chat actions|conversation actions/i.test((element.getAttribute('aria-label') || '').trim()));
-    for (const button of headerButtons) {
-      if (isArchiveDeadlinePassed(archiveContext)) return null;
-      try {
-        simulateRealClick(button);
-      } catch (error) {
-        continue;
-      }
-      const item = await waitForArchiveItem();
-      if (item) return item;
-      closeContextMenu();
-      await pause(200);
-    }
-    return null;
-  }
-
-  // Повторная проверка перед архивированием: диалог действительно отмечен в папке отказавшихся
-  // (чекбокс папки в подменю «Добавить в папку» имеет aria-checked === "true").
-  async function verifyDialogInRejectedFolder(peerId, rejectedFolder, archiveContext) {
-    const id = String(peerId || '').trim();
-    const folderName = String(rejectedFolder || '').trim() || DEFAULT_REJECTED_FOLDER;
-    if (!id) return false;
-    if (isArchiveDeadlinePassed(archiveContext)) return false;
-    let listItem = findExactPeerDialogElement(id) || findDialogListItem(id);
-    if (!listItem || !listItem.isConnected) return false;
-    try {
-      listItem.scrollIntoView({ block: 'center' });
-    } catch (error) {
-      // пропускаем
-    }
-    await pause(200);
-    listItem = findExactPeerDialogElement(id) || (listItem.isConnected ? listItem : null);
-    if (!listItem) return false;
-    const menuOpened = await openMenuForListItem(listItem);
-    if (!menuOpened) {
-      closeContextMenu();
-      return false;
-    }
-    const addItem = findMenuItemByLabel('Добавить в папку') || findAddToFolderMenuItem();
-    if (!addItem) {
-      closeContextMenu();
-      return false;
-    }
-    try {
-      simulateRealClick(addItem);
-    } catch (error) {
-      closeContextMenu();
-      return false;
-    }
-    await pause(500);
-    let confirmed = false;
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      if (isArchiveDeadlinePassed(archiveContext)) break;
-      const box = findFolderCheckbox(folderName);
-      if (box) {
-        confirmed = box.getAttribute('aria-checked') === 'true';
-        break;
-      }
-      await pause(200);
-    }
-    closeContextMenu();
-    await pause(250);
-    return confirmed;
-  }
-
-  // Подтверждение архивирования: меню закрылось, а диалог исчез из списка или
-  // открытый диалог в адресной строке сменился.
-  async function waitForArchiveConfirmation(peerId, archiveContext) {
-    const id = String(peerId || '').trim();
-    const attempts = Math.max(1, Math.round(ARCHIVE_CONFIRM_TIMEOUT_MS / 200));
-    for (let attempt = 0; attempt < attempts; attempt += 1) {
-      if (isArchiveDeadlinePassed(archiveContext)) return false;
-      const menuOpen = getVisibleArchiveMenuItems().some((item) => isArchiveMenuForDialog(item, id));
-      if (!menuOpen) {
-        const listItem = findExactPeerDialogElement(id);
-        const urlPeerId = getCurrentDialogPeerIdFromUrl();
-        const dialogClosed = Boolean(urlPeerId) && urlPeerId !== id;
-        if (!listItem || dialogClosed) return true;
-      }
-      await pause(200);
-    }
-    return false;
-  }
-
-  // Архивирует текущий (открытый и проверенный) диалог через штатное меню ВК:
-  // ждёт кнопку «Архивировать», проверяет принадлежность меню нужному диалогу,
-  // нажимает и подтверждает результат. Повторно один диалог не архивируется.
-  async function archiveCurrentDialogAfterMove(peerId, name, archiveContext) {
-    const id = String(peerId || '').trim();
-    if (!id) return { archived: false, reason: 'peer-id-missing' };
-    if (archivedDialogPeerIds.has(id)) return { archived: false, reason: 'already-archived-in-run' };
-    if (isArchiveDeadlinePassed(archiveContext)) return { archived: false, reason: 'archive-timeout' };
-
-    try {
-      const clients = await getClients();
-      const stored = clients.find((client) => client && String(client.peerId || '').trim() === id);
-      if (stored && stored.archivedAfterMove === true) {
-        archivedDialogPeerIds.add(id);
-        return { archived: false, reason: 'already-archived' };
-      }
-    } catch (error) {
-      // хранилище недоступно — не блокируем архивирование
-    }
-
-    // Диалог в адресной строке должен совпадать с переносимым (защита от архивации чужого диалога).
-    const urlPeerId = getCurrentDialogPeerIdFromUrl();
-    if (urlPeerId && urlPeerId !== id) {
-      return { archived: false, reason: 'wrong-dialog-open' };
-    }
-    if (isArchiveDeadlinePassed(archiveContext)) return { archived: false, reason: 'archive-timeout' };
-
-    const archiveItem = await openArchiveMenuForDialog(id, name, archiveContext);
-    if (!archiveItem) {
-      closeContextMenu();
-      const reason = isArchiveDeadlinePassed(archiveContext) ? 'archive-timeout' : 'archive-button-not-found';
-      return { archived: false, reason };
-    }
-    if (!isArchiveMenuForDialog(archiveItem, id, name)) {
-      closeContextMenu();
-      return { archived: false, reason: 'menu-peer-mismatch' };
-    }
-    try {
-      simulateRealClick(archiveItem);
-    } catch (error) {
-      closeContextMenu();
-      return { archived: false, reason: 'archive-click-failed' };
-    }
-    // Клик по «Архивировать» реально выполнен — фиксируем диалог, чтобы не архивировать его повторно.
-    archivedDialogPeerIds.add(id);
-
-    const confirmed = await waitForArchiveConfirmation(id, archiveContext);
-    if (!confirmed) closeContextMenu();
-    return { archived: confirmed, reason: confirmed ? '' : 'archive-unconfirmed' };
-  }
-
-  // Архивирует диалог после подтверждённого переноса в папку отказавшихся.
-  // Полностью изолированный шаг: проверка папки и архивирование выполняются в одном
-  // ограниченном по времени блоке (archiveContext.deadline) без withCrmTimeout, поэтому
-  // после выхода из функции в фоне не остаётся никаких действий с DOM.
-  // Функция никогда не бросает исключение: ошибка пишется в лог и storage,
-  // а обработка остальных клиентов продолжается.
-  async function archiveDialogAfterMove(client, peerId, name, rejectedFolder) {
-    const id = String(peerId || (client && (client.dialogPeerId || client.peerId)) || '').trim();
-    const displayName = String(name || (client && client.name) || '').trim();
-    const storagePeerId = String((client && client.peerId) || '').trim();
-    if (!id) return { archived: false, reason: 'peer-id-missing' };
-
-    const archiveContext = { deadline: Date.now() + ARCHIVE_CLIENT_TIMEOUT_MS };
-    let outcome = { archived: false, reason: 'archive-failed' };
-    try {
-      const folderConfirmed = await verifyDialogInRejectedFolder(id, rejectedFolder, archiveContext);
-      if (!folderConfirmed) {
-        outcome = {
-          archived: false,
-          reason: isArchiveDeadlinePassed(archiveContext) ? 'archive-timeout' : 'folder-not-confirmed'
-        };
-      } else {
-        const result = await archiveCurrentDialogAfterMove(id, displayName, archiveContext);
-        outcome = result && typeof result === 'object' ? result : { archived: false, reason: 'archive-failed' };
-      }
-    } catch (error) {
-      outcome = { archived: false, reason: 'archive-error' };
-    } finally {
-      try {
-        closeContextMenu();
-      } catch (error) {
-        // пропускаем
-      }
-    }
-
-    if (storagePeerId) {
-      try {
-        await upsertClient({
-          peerId: storagePeerId,
-          archivedAfterMove: outcome.archived === true,
-          archivedAfterMoveAt: outcome.archived === true ? Date.now() : null,
-          archiveAfterMoveReason: outcome.archived === true ? '' : String(outcome.reason || 'archive-failed')
-        });
-      } catch (error) {
-        console.warn('[CRM Messenger] Не удалось сохранить результат архивирования:', displayName || id, error);
-      }
-    }
-
-    if (outcome.archived === true) {
-      console.log('[CRM Messenger] Диалог архивирован после переноса в папку отказавшихся:', displayName || id);
-    } else {
-      console.warn('[CRM Messenger] Архивирование не выполнено:', displayName || id, outcome.reason);
-    }
-    return outcome;
-  }
-
   // ===== 4. Анализ переписки и обход диалогов папки =====
 
   function buildFallbackAnalysis() {
@@ -2639,8 +2344,6 @@
     if (scanning) return { started: false, reason: 'already-running' };
     scanning = true;
     stopRequested = false;
-    // Новый запуск обхода — сбрасываем список уже архивированных в этом сеансе страницы.
-    archivedDialogPeerIds.clear();
 
     const settings = await getSettings();
     const opts = options && typeof options === 'object' ? options : {};
@@ -2810,22 +2513,6 @@
         folderMovedAt: Date.now(),
         folderMoveReason: ''
       });
-      // Автоматическое архивирование: изолировано, ошибка не влияет на результат переноса.
-      // Проверка папки и архивирование выполняются внутри archiveDialogAfterMove с общим дедлайном.
-      try {
-        const archiveResult = await archiveDialogAfterMove({ peerId, name: item.name }, peerId, item.name, rejectedFolder);
-        result.archived = archiveResult.archived === true;
-        if (!result.archived) result.archiveReason = archiveResult.reason || '';
-      } catch (error) {
-        result.archived = false;
-        result.archiveReason = 'archive-error';
-        console.warn('[CRM Messenger] Ошибка шага архивирования (перенос выполнен):', item.name || peerId, error);
-        try {
-          closeContextMenu();
-        } catch (innerError) {
-          // пропускаем
-        }
-      }
     }
     return result;
   }
@@ -3072,8 +2759,6 @@
     transferInProgress = true;
     let queue = [];
     try {
-      // Новый запуск переноса — сбрасываем список уже архивированных в этом сеансе страницы.
-      archivedDialogPeerIds.clear();
       const settings = await getSettings();
       const sourceFolder = String((message && message.sourceFolder) || settings.sourceFolder).trim() || DEFAULT_SOURCE_FOLDER;
       const rejectedFolder = String((message && message.rejectedFolder) || settings.rejectedFolder).trim() || DEFAULT_REJECTED_FOLDER;

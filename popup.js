@@ -3,7 +3,12 @@ const nicheInput = document.getElementById('niche');
 const leadsElement = document.getElementById('leads');
 const countElement = document.getElementById('count');
 const statusElement = document.getElementById('status');
+const leadsSearchInput = document.getElementById('leadsSearchInput');
+const bulkOutreachBtn = document.getElementById('bulkOutreachBtn');
+const stopOutreachBtn = document.getElementById('stopOutreachBtn');
+const outreachProgress = document.getElementById('outreachProgress');
 const scoring = globalThis.VkLeadScoring || null;
+let leadsCache = [];
 
 function setStatus(message) {
   statusElement.textContent = message;
@@ -236,8 +241,26 @@ function getSiteStatusBadge(lead) {
   return { label: 'ВК проверен (сайта нет)', badgeClass: 'no-website' };
 }
 
+function buildOutreachMessage(lead) {
+  const companyName = (lead && lead.name) || 'ваша компания';
+  const description = ((lead && lead.vkDescription) || '').replace(/\s+/g, ' ').trim();
+  const direction = extractBusinessDirection(description);
+  const opening = direction
+    ? `Здравствуйте, увидел вашу компанию ${companyName} и посмотрел в группе информацию о ${direction}.`
+    : `Здравствуйте, увидел вашу компанию ${companyName} и зашел к вам в группу. Увидел, что заказы сейчас принимаете через сообщения, поэтому решил написать.`;
+  return `${opening} Я занимаюсь разработкой сайтов и могу сделать для вас аккуратный сайт с каталогом и корзиной, чтобы клиентам было удобнее выбирать и оформлять заказы. Если актуально, могу сделать для вас бесплатный пример главной страницы именно под вашу компанию, чтобы вы посмотрели, как это будет выглядеть.`;
+}
+
 async function renderLeads() {
-  const leads = await getLeads();
+  leadsCache = await getLeads();
+  renderLeadsList();
+}
+
+// Отрисовка списка компаний с учётом поиска. Работает только с уже загруженным массивом leadsCache
+// и не изменяет исходный массив leads в хранилище.
+function renderLeadsList() {
+  const leads = Array.isArray(leadsCache) ? leadsCache : [];
+  const query = String((leadsSearchInput && leadsSearchInput.value) || '').trim().toLowerCase();
   leadsElement.replaceChildren();
   countElement.textContent = String(leads.length);
 
@@ -249,7 +272,19 @@ async function renderLeads() {
     return;
   }
 
-  leads.forEach((lead, index) => {
+  const indexedLeads = leads.map((lead, index) => ({ lead, index }));
+  const visibleLeads = query
+    ? indexedLeads.filter(({ lead }) => String((lead && lead.name) || '').toLowerCase().includes(query))
+    : indexedLeads;
+  if (visibleLeads.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'Ничего не найдено по запросу';
+    leadsElement.append(empty);
+    return;
+  }
+
+  visibleLeads.forEach(({ lead, index }) => {
     const card = document.createElement('article');
     card.className = lead.visited ? 'lead visited' : 'lead';
 
@@ -285,6 +320,13 @@ async function renderLeads() {
       siteLink.title = `Открыть для ручной проверки: ${lead.detectedSiteUrl}`;
     }
 
+    let closedProfileBadge = null;
+    if (lead.closedProfile === true) {
+      closedProfileBadge = document.createElement('span');
+      closedProfileBadge.className = 'closed-profile-badge';
+      closedProfileBadge.textContent = 'Закрытый профиль';
+    }
+
     const actions = document.createElement('div');
     actions.className = 'lead-actions';
 
@@ -309,13 +351,7 @@ async function renderLeads() {
       writeButton.type = 'button';
       writeButton.textContent = 'Написать в ВК';
       writeButton.addEventListener('click', async () => {
-        const companyName = lead.name || 'ваш магазин';
-        const description = (lead.vkDescription || '').replace(/\s+/g, ' ').trim();
-        const direction = extractBusinessDirection(description);
-        const opening = direction
-          ? `Здравствуйте, увидел ваш магазин ${companyName} и посмотрел в группе информацию о ${direction}.`
-          : `Здравствуйте, увидел ваш магазин ${companyName} и зашел к вам в группу. Увидел, что заказы сейчас принимаете через сообщения, поэтому решил написать.`;
-        const message = `${opening} Я занимаюсь разработкой сайтов и могу сделать для вас аккуратный сайт с каталогом и корзиной, чтобы клиентам было удобнее выбирать и оформлять заказы. Если актуально, могу сделать для вас бесплатный пример главной страницы именно под ваш магазин, чтобы вы посмотрели, как это будет выглядеть.`;
+        const message = buildOutreachMessage(lead);
         const targetUrl = lead.contactUrl || lead.vkUrl;
 
         try {
@@ -441,6 +477,7 @@ async function renderLeads() {
 
     card.append(name);
     if (badge) card.append(badge);
+    if (closedProfileBadge) card.append(closedProfileBadge);
     if (scoreBadge) card.append(scoreBadge);
     if (siteLink) card.append(siteLink);
     card.append(actions);
@@ -675,9 +712,93 @@ chrome.storage.local.get({ city: '', niche: '', vkChecking: false, vkCheckProgre
   if (result.vkChecking) setStatus(`Проверка ВК: ${result.vkCheckProgress || 0} из ${result.vkCheckTotal || 0}`);
 });
 
+// ===== Полуавтоматическая рассылка «Написать 20-ти» =====
+const OUTREACH_LIMIT = 20;
+let outreachStateCache = null;
+
+function sendOutreachRuntimeMessage(payload) {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage(payload, (response) => {
+      void chrome.runtime.lastError;
+      resolve(response || null);
+    });
+  });
+}
+
+function getEligibleOutreachLeads(leads) {
+  return (Array.isArray(leads) ? leads : []).filter((lead) => lead
+    && lead.vkChecked === true
+    && lead.visited !== true
+    && lead.closedProfile !== true
+    && Boolean(lead.contactUrl || lead.vkUrl));
+}
+
+function renderOutreachProgress(state) {
+  outreachStateCache = state && typeof state === 'object' ? state : null;
+  const limit = Number(outreachStateCache && outreachStateCache.limit) || OUTREACH_LIMIT;
+  const sentCount = Number(outreachStateCache && outreachStateCache.sentCount) || 0;
+  const active = Boolean(outreachStateCache && outreachStateCache.active === true);
+  const currentName = active && outreachStateCache.currentName ? ` · ${outreachStateCache.currentName}` : '';
+  const notice = outreachStateCache && outreachStateCache.notice ? ` · ${outreachStateCache.notice}` : '';
+  if (outreachProgress) {
+    outreachProgress.textContent = `Отправлено: ${sentCount} из ${limit}${currentName}${notice}`;
+  }
+  if (bulkOutreachBtn) bulkOutreachBtn.disabled = active;
+  if (stopOutreachBtn) stopOutreachBtn.disabled = !active;
+}
+
+async function startBulkOutreach() {
+  const leads = await getLeads();
+  const eligible = getEligibleOutreachLeads(leads);
+  if (eligible.length === 0) {
+    setStatus('Нет проверенных компаний для рассылки');
+    return;
+  }
+  const queue = eligible.map((lead) => ({
+    vkUrl: lead.vkUrl,
+    name: lead.name || lead.vkUrl,
+    targetUrl: lead.contactUrl || lead.vkUrl,
+    text: buildOutreachMessage(lead)
+  }));
+  const response = await sendOutreachRuntimeMessage({ action: 'OUTREACH_START', queue, limit: OUTREACH_LIMIT });
+  if (response && response.ok) {
+    setStatus(`Рассылка запущена: 0 из ${OUTREACH_LIMIT}`);
+  } else {
+    setStatus('Не удалось запустить рассылку');
+  }
+}
+
+async function stopBulkOutreach() {
+  await sendOutreachRuntimeMessage({ action: 'OUTREACH_STOP' });
+  setStatus('Рассылка остановлена');
+}
+
+if (leadsSearchInput) {
+  leadsSearchInput.addEventListener('input', () => {
+    renderLeadsList();
+  });
+}
+
+if (bulkOutreachBtn) {
+  bulkOutreachBtn.addEventListener('click', () => {
+    startBulkOutreach().catch(() => setStatus('Не удалось запустить рассылку'));
+  });
+}
+
+if (stopOutreachBtn) {
+  stopOutreachBtn.addEventListener('click', () => {
+    stopBulkOutreach().catch(() => setStatus('Не удалось остановить рассылку'));
+  });
+}
+
+chrome.storage.local.get({ outreachState: null }, (result) => {
+  renderOutreachProgress(result.outreachState);
+});
+
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== 'local') return;
   if (changes.leads) renderLeads();
+  if (changes.outreachState) renderOutreachProgress(changes.outreachState.newValue);
   if (changes.vkChecking || changes.vkCheckProgress || changes.vkCheckTotal || changes.leads) {
     chrome.storage.local.get({ vkChecking: false, vkCheckProgress: 0, vkCheckTotal: 0 }, (state) => {
       if (state.vkChecking) {

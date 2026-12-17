@@ -1013,6 +1013,497 @@
     console.log('[VK Checker] Текст вставлен в поле личного сообщения, отправка не выполнялась');
   }
 
+  // ===== Полуавтоматическая рассылка «Написать 20-ти» =====
+  const OUTREACH_TASK_KEY = 'outreachTask';
+  const OUTREACH_STATE_KEY = 'outreachState';
+  const OUTREACH_MESSAGE_BUTTON_SELECTOR = 'button[aria-label="Написать сообщение"], a[aria-label="Написать сообщение"], button:has(.vkuiIcon--message_outline_20)';
+  const OUTREACH_COMPOSER_SELECTOR = '[contenteditable="true"][data-testid="vkme_composer_input"]';
+  let outreachTaskInProgress = false;
+
+  function sendOutreachRuntimeMessage(payload) {
+    return new Promise((resolve) => {
+      chrome.runtime.sendMessage(payload, (response) => {
+        void chrome.runtime.lastError;
+        resolve(response || null);
+      });
+    });
+  }
+
+  function findOutreachMessageButton() {
+    let button = null;
+    try {
+      button = document.querySelector(OUTREACH_MESSAGE_BUTTON_SELECTOR);
+    } catch (error) {
+      button = document.querySelector('button[aria-label="Написать сообщение"], a[aria-label="Написать сообщение"]');
+    }
+    if (!button) return null;
+    return isVisible(button) ? button : null;
+  }
+
+  function clickOutreachMessageButton(button) {
+    try {
+      button.click();
+      return true;
+    } catch (error) {
+      try {
+        button.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+        return true;
+      } catch (innerError) {
+        return false;
+      }
+    }
+  }
+
+  // Поле ввода сообщения: точный селектор VK, иначе div[role="textbox"] внутри открытого диалога.
+  function findOutreachComposerInput() {
+    const primary = Array.from(document.querySelectorAll(OUTREACH_COMPOSER_SELECTOR))
+      .find((element) => isVisible(element));
+    if (primary) return primary;
+    const dialogRoots = Array.from(document.querySelectorAll('[role="dialog"], .im-chat-input, .ConvoHistory, .im-page, [class*="Convo"]'))
+      .filter((root) => isVisible(root) && !root.closest(wallSelector));
+    for (const root of dialogRoots) {
+      const candidates = Array.from(root.querySelectorAll('div[role="textbox"], [contenteditable="true"]'));
+      const input = candidates.find((element) => isVisible(element) && !element.closest(wallSelector));
+      if (input) return input;
+    }
+    return Array.from(document.querySelectorAll('div[role="textbox"]'))
+      .find((element) => isVisible(element) && !element.closest(wallSelector)) || null;
+  }
+
+  async function waitForOutreachComposerInput(timeoutMs) {
+    const deadline = Date.now() + (Number(timeoutMs) || 6000);
+    while (Date.now() < deadline) {
+      const input = findOutreachComposerInput();
+      if (input) return input;
+      await pause(250);
+    }
+    return findOutreachComposerInput();
+  }
+
+  function getOutreachComposerText(input) {
+    if (!input) return '';
+    return String(input.innerText || input.textContent || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  function insertOutreachText(input, text) {
+    input.focus();
+    try {
+      document.execCommand('insertText', false, text);
+    } catch (error) {
+      console.warn('[VK Checker] Не удалось вставить текст через execCommand:', error);
+    }
+    input.dispatchEvent(new InputEvent('input', { bubbles: true }));
+  }
+
+  function outreachTextWasInserted(input, text) {
+    const current = getOutreachComposerText(input);
+    const expectedStart = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+    return Boolean(current) && (!expectedStart || current.includes(expectedStart));
+  }
+
+  function hasOutreachSentMessage(text) {
+    const needle = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    if (!needle) return false;
+    return Array.from(document.querySelectorAll('[data-testid="vkme_message_text"]'))
+      .some((node) => isVisible(node) && getOutreachComposerText(node).includes(needle));
+  }
+
+  function isOutreachSendButton(element) {
+    if (!element) return false;
+    const label = `${element.getAttribute('aria-label') || ''} ${element.getAttribute('data-testid') || ''} ${element.className || ''}`;
+    return /отправ|send/i.test(label);
+  }
+
+  function isOutreachTopFrame() {
+    try {
+      return window.top === window;
+    } catch (error) {
+      return true;
+    }
+  }
+
+  function outreachLog(...args) {
+    console.log('[VK Outreach]', ...args);
+  }
+
+  function normalizeOutreachText(value) {
+    return String(value || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  // Первые 38 символов вставленного текста — используются для поиска сообщения в истории диалога/мини-чата.
+  function getOutreachSnippet(text) {
+    return normalizeOutreachText(text).slice(0, 38);
+  }
+
+  function isOutreachSnippetInHistory(snippet) {
+    const needle = normalizeOutreachText(snippet);
+    if (!needle) return false;
+    const selectors = [
+      '[data-testid="vkme_message_text"]',
+      '[class*="ConvoMessage"]',
+      '[class*="MessageBubble"]',
+      '[class*="FCConvo"] [class*="message"]',
+      '[class*="FCConvo"] [class*="Message"]',
+      '.im_msg_text',
+      '[class*="ConvoHistory"] [class*="text"]'
+    ];
+    for (const selector of selectors) {
+      let nodes = [];
+      try {
+        nodes = Array.from(document.querySelectorAll(selector));
+      } catch (error) {
+        nodes = [];
+      }
+      for (const node of nodes) {
+        if (!isVisible(node)) continue;
+        const text = normalizeOutreachText(node.innerText || node.textContent || '');
+        if (text && text.includes(needle)) return true;
+      }
+    }
+    return false;
+  }
+
+  function findOutreachSendButton() {
+    const selectors = [
+      'button[data-testid="vkme_composer_send"]',
+      'button.ConvoComposer__sendButton--submit',
+      'button[aria-label="Отправить сообщение"]',
+      'button[aria-label*="Отправить"]'
+    ];
+    for (const selector of selectors) {
+      try {
+        const button = Array.from(document.querySelectorAll(selector)).find((element) => isVisible(element));
+        if (button) return button;
+      } catch (error) {
+        // некорректный селектор — пропускаем
+      }
+    }
+    return null;
+  }
+
+  function findOutreachMicButton() {
+    const selectors = [
+      'button[aria-label*="Голос"]',
+      'button[aria-label*="Микрофон"]',
+      'button[data-testid*="voice"]',
+      'button[data-testid*="mic"]',
+      'button[class*="voice" i]',
+      'button[class*="mic" i]'
+    ];
+    for (const selector of selectors) {
+      try {
+        const button = Array.from(document.querySelectorAll(selector)).find((element) => isVisible(element));
+        if (button) return button;
+      } catch (error) {
+        // некорректный селектор — пропускаем
+      }
+    }
+    return null;
+  }
+
+  async function updateOutreachTaskStage(task, stage) {
+    await chrome.storage.local.set({
+      [OUTREACH_TASK_KEY]: { ...task, stage, timestamp: Date.now() }
+    });
+  }
+
+  async function markOutreachClosedProfile(vkUrl) {
+    const state = await chrome.storage.local.get({ leads: [] });
+    const leads = Array.isArray(state.leads) ? state.leads : [];
+    const lead = leads.find((item) => item && item.vkUrl === vkUrl);
+    if (lead) {
+      lead.closedProfile = true;
+      await chrome.storage.local.set({ leads });
+    }
+  }
+
+  // Автоматическая отправка подготовленного сообщения (мини-чат .FCConvo_composer и обычный диалог):
+  // 1) пауза 500 мс, чтобы React обновил состояние и повесил класс ConvoComposer__sendButton--submit;
+  // 2) полная цепочка событий мыши (pointerdown → mousedown → pointerup → mouseup → click) на кнопке
+  //    отправки или вложенной svg.vkuiIcon--send_24 (React не всегда принимает обычный button.click());
+  // 3) если через 800 мс кнопка всё ещё submit и текст не очистился — запасной Enter через keydown;
+  // 4) подтверждение до 5 секунд (шаг 250 мс): класс ConvoComposer__sendButton--mic или очистка поля ввода.
+  async function sendOutreachMessageAutomatically(input, task) {
+    const COMPOSER_INPUT_SELECTOR = '[data-testid="vkme_composer_input"]';
+    const SEND_BUTTON_SELECTOR = 'button[data-testid="vkme_composer_send"], button.ConvoComposer__sendButton--submit, button[aria-label="Отправить сообщение"]';
+    const snippet = getOutreachSnippet(task && task.text);
+    const isTopFrame = isOutreachTopFrame();
+
+    outreachLog('Запуск автоматической отправки:', task.name || task.vkUrl, '| frame:', isTopFrame ? 'top' : 'iframe');
+    outreachLog('Запомненный snippet:', JSON.stringify(snippet));
+
+    const readInputLength = (element) => {
+      if (!element) return 0;
+      const raw = String(element.textContent || '').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
+      if (raw) return raw.length;
+      return getOutreachComposerText(element).length;
+    };
+    let composerInput = input && input.isConnected ? input : null;
+    const getCurrentComposerInput = () => {
+      try {
+        const visibleInputs = Array.from(document.querySelectorAll(COMPOSER_INPUT_SELECTOR))
+          .filter((element) => isVisible(element));
+        if (visibleInputs.length > 0) return visibleInputs[0];
+      } catch (error) {
+        // пропускаем
+      }
+      if (composerInput && composerInput.isConnected && isVisible(composerInput)) return composerInput;
+      return findOutreachComposerInput();
+    };
+    composerInput = getCurrentComposerInput() || composerInput;
+    const initialLength = readInputLength(composerInput);
+    let sawText = initialLength > 0;
+    outreachLog('Поле ввода перед отправкой:', composerInput ? {
+      testid: composerInput.getAttribute('data-testid') || '',
+      initialLength: initialLength
+    } : null);
+
+    const getSendButton = () => {
+      try {
+        const buttons = Array.from(document.querySelectorAll(SEND_BUTTON_SELECTOR))
+          .filter((element) => isVisible(element));
+        return buttons[0] || null;
+      } catch (error) {
+        return null;
+      }
+    };
+    const isSubmitButton = (button) => Boolean(button) && (
+      /ConvoComposer__sendButton--submit/i.test(String(button.className || ''))
+      || /отправить/i.test(String(button.getAttribute('aria-label') || ''))
+    );
+    const isMicButton = (button) => Boolean(button)
+      && /ConvoComposer__sendButton--mic/i.test(String(button.className || ''));
+
+    const dispatchMouseSequence = (element) => {
+      if (!element) return false;
+      const rect = typeof element.getBoundingClientRect === 'function'
+        ? element.getBoundingClientRect()
+        : { left: 0, top: 0, width: 0, height: 0 };
+      const clientX = Math.round(rect.left + rect.width / 2);
+      const clientY = Math.round(rect.top + rect.height / 2);
+      const mouseInit = { bubbles: true, cancelable: true, view: window, button: 0, buttons: 1, clientX, clientY };
+      const pointerInit = { ...mouseInit, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+      const createPointerEvent = (type) => (typeof PointerEvent === 'function'
+        ? new PointerEvent(type, pointerInit)
+        : new MouseEvent(type, mouseInit));
+      const sequence = [
+        () => createPointerEvent('pointerdown'),
+        () => new MouseEvent('mousedown', mouseInit),
+        () => createPointerEvent('pointerup'),
+        () => new MouseEvent('mouseup', mouseInit),
+        () => new MouseEvent('click', mouseInit)
+      ];
+      let dispatched = false;
+      for (const createEvent of sequence) {
+        try {
+          element.dispatchEvent(createEvent());
+          dispatched = true;
+        } catch (error) {
+          // пропускаем неподдерживаемое событие
+        }
+      }
+      return dispatched;
+    };
+
+    const dispatchEnterKeyDown = (element) => {
+      if (!element) return false;
+      try {
+        const init = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+        const event = new KeyboardEvent('keydown', init);
+        try {
+          Object.defineProperty(event, 'keyCode', { get: () => 13 });
+          Object.defineProperty(event, 'which', { get: () => 13 });
+        } catch (error) {
+          // игнорируем, если свойства уже заданы
+        }
+        element.dispatchEvent(event);
+        return true;
+      } catch (error) {
+        return false;
+      }
+    };
+
+    const checkSentConfirmed = () => {
+      const currentInput = getCurrentComposerInput();
+      const currentLength = readInputLength(currentInput);
+      if (!sawText && currentLength > 0) {
+        sawText = true;
+        return false;
+      }
+      const composerCleared = sawText && currentLength === 0;
+      const button = getSendButton();
+      const submitStill = isSubmitButton(button);
+      const micShown = isMicButton(button);
+      const buttonBecameMic = micShown || (Boolean(button) && !submitStill && composerCleared);
+      return composerCleared || buttonBecameMic;
+    };
+
+    // Короткая пауза после вставки текста, чтобы React обновил состояние и класс кнопки отправки.
+    await pause(500);
+
+    // 1. Полная эмуляция клика по кнопке отправки (или по вложенной svg-иконке отправки).
+    let button = getSendButton();
+    outreachLog('Кнопка отправки найдена:', button ? {
+      dataTestId: button.getAttribute('data-testid') || '',
+      ariaLabel: button.getAttribute('aria-label') || '',
+      className: String(button.className || '')
+    } : null);
+    if (button) {
+      const sendIcon = button.querySelector('svg.vkuiIcon--send_24') || button.querySelector('svg');
+      outreachLog('Эмулирую pointerdown→mousedown→pointerup→mouseup→click по:',
+        sendIcon ? 'svg.vkuiIcon--send_24' : 'кнопке отправки');
+      dispatchMouseSequence(sendIcon || button);
+    } else {
+      console.warn('[VK Outreach] Кнопка отправки не найдена перед автоотправкой:', task.name || task.vkUrl);
+    }
+
+    // Если через 800 мс кнопка всё ещё submit и текст в поле не очистился — запасной Enter через keydown.
+    await pause(800);
+    button = getSendButton();
+    const stillSubmitAfterClick = isSubmitButton(button);
+    if (!checkSentConfirmed() && (stillSubmitAfterClick || !button)) {
+      outreachLog('Клик не сработал (кнопка всё ещё submit / текст не очистился) — запасная отправка через KeyboardEvent Enter');
+      dispatchEnterKeyDown(getCurrentComposerInput());
+    }
+
+    // 2. Подтверждение отправки: до 5 секунд с проверкой каждые 250 мс.
+    const confirmDeadline = Date.now() + 5000;
+    while (Date.now() < confirmDeadline) {
+      if (checkSentConfirmed()) {
+        outreachLog('Отправка подтверждена (кнопка --mic или поле ввода очищено):', task.name || task.vkUrl);
+        return 'sent';
+      }
+      const state = await chrome.storage.local.get({ [OUTREACH_STATE_KEY]: null });
+      if (!state[OUTREACH_STATE_KEY] || state[OUTREACH_STATE_KEY].active !== true) {
+        outreachLog('Рассылка остановлена пользователем во время отправки');
+        return 'stopped';
+      }
+      await pause(250);
+    }
+    if (checkSentConfirmed()) {
+      outreachLog('Отправка подтверждена (кнопка --mic или поле ввода очищено):', task.name || task.vkUrl);
+      return 'sent';
+    }
+    console.warn('[VK Outreach] Отправка не подтверждена за 5 секунд:', task.name || task.vkUrl);
+    return 'not-confirmed';
+  }
+
+  // Обработка задания рассылки: кнопка «Написать сообщение» → диалог → вставка текста →
+  // автоматическая отправка. Закрытый профиль помечается closedProfile и пропускается.
+  async function processOutreachTask() {
+    if (outreachTaskInProgress) return;
+    const state = await chrome.storage.local.get({ [OUTREACH_TASK_KEY]: null, [OUTREACH_STATE_KEY]: null });
+    const task = state[OUTREACH_TASK_KEY];
+    const outreachState = state[OUTREACH_STATE_KEY];
+    if (!task || !task.vkUrl || !task.text) return;
+    if (!outreachState || outreachState.active !== true) {
+      await chrome.storage.local.remove(OUTREACH_TASK_KEY);
+      return;
+    }
+    if (Date.now() - Number(task.timestamp || 0) > 60 * 60 * 1000) {
+      await chrome.storage.local.remove(OUTREACH_TASK_KEY);
+      return;
+    }
+
+    const isTopFrame = isOutreachTopFrame();
+    const snippet = getOutreachSnippet(task.text);
+    outreachLog('Задание рассылки получено:', {
+      company: task.name || task.vkUrl,
+      vkUrl: task.vkUrl,
+      stage: task.stage || 'start',
+      frame: isTopFrame ? 'top' : 'iframe',
+      snippet: snippet
+    });
+
+    // Во фрейме (мини-чат ВК) обрабатываем только стадию открытого диалога:
+    // кнопку «Написать сообщение» и признак закрытого профиля определяет основной фрейм.
+    if (!isTopFrame && task.stage !== 'dialog' && task.stage !== 'prepared') {
+      outreachLog('Фрейм: стадия ещё не диалог, жду открытия диалога в основном фрейме');
+      return;
+    }
+
+    outreachTaskInProgress = true;
+    try {
+      await pause(1200);
+
+      if (task.stage !== 'dialog' && task.stage !== 'prepared') {
+        const msgButton = findOutreachMessageButton();
+        if (!msgButton) {
+          console.warn('[VK Outreach] Кнопка «Написать сообщение» не найдена — закрытый профиль:', task.name || task.vkUrl);
+          await markOutreachClosedProfile(task.vkUrl);
+          await chrome.storage.local.remove(OUTREACH_TASK_KEY);
+          await sendOutreachRuntimeMessage({ action: 'OUTREACH_CLOSED_PROFILE', vkUrl: task.vkUrl, name: task.name || '' });
+          return;
+        }
+        outreachLog('Кнопка «Написать сообщение» найдена, нажимаю:', task.name || task.vkUrl);
+        await updateOutreachTaskStage(task, 'dialog');
+        clickOutreachMessageButton(msgButton);
+        await pause(1000);
+      }
+
+      const input = await waitForOutreachComposerInput(6000);
+      if (!input) {
+        if (!isTopFrame) {
+          outreachLog('Фрейм: поле ввода не найдено, обработку продолжит основной фрейм');
+          return;
+        }
+        const hasComposerFrame = Boolean(document.querySelector('iframe'));
+        if (hasComposerFrame) {
+          outreachLog('Поле ввода не найдено в основном документе, но есть iframe мини-чата — обработку продолжит фрейм');
+          return;
+        }
+        console.warn('[VK Outreach] Поле ввода сообщения не найдено:', task.name || task.vkUrl);
+        await chrome.storage.local.remove(OUTREACH_TASK_KEY);
+        await sendOutreachRuntimeMessage({ action: 'OUTREACH_PREPARE_FAILED', vkUrl: task.vkUrl, name: task.name || '', reason: 'composer-not-found' });
+        return;
+      }
+      outreachLog('Поле ввода найдено:', {
+        company: task.name || task.vkUrl,
+        testid: input.getAttribute('data-testid') || '',
+        className: String(input.className || '')
+      });
+
+      if (!outreachTextWasInserted(input, task.text)) {
+        outreachLog('Вставляю подготовленный текст сообщения в поле ввода:', task.name || task.vkUrl);
+        insertOutreachText(input, task.text);
+        await pause(300);
+      }
+      if (!outreachTextWasInserted(input, task.text)) {
+        console.warn('[VK Outreach] Текст сообщения не появился в поле ввода:', task.name || task.vkUrl);
+        await chrome.storage.local.remove(OUTREACH_TASK_KEY);
+        await sendOutreachRuntimeMessage({ action: 'OUTREACH_PREPARE_FAILED', vkUrl: task.vkUrl, name: task.name || '', reason: 'text-not-inserted' });
+        return;
+      }
+      await updateOutreachTaskStage(task, 'prepared');
+      outreachLog('Текст вставлен, перехожу к автоматической отправке:', task.name || task.vkUrl, '| snippet:', JSON.stringify(snippet));
+
+      const outcome = await sendOutreachMessageAutomatically(input, task);
+      await chrome.storage.local.remove(OUTREACH_TASK_KEY);
+      if (outcome === 'sent') {
+        outreachLog('Отправка подтверждена, вызываю chrome.runtime.sendMessage({ action: "OUTREACH_MESSAGE_SENT" }):', task.name || task.vkUrl);
+        chrome.runtime.sendMessage({ action: 'OUTREACH_MESSAGE_SENT', vkUrl: task.vkUrl, name: task.name || '' }, (response) => {
+          if (chrome.runtime.lastError) {
+            console.error('[VK Outreach] Ошибка chrome.runtime.sendMessage OUTREACH_MESSAGE_SENT:', chrome.runtime.lastError.message);
+            return;
+          }
+          outreachLog('OUTREACH_MESSAGE_SENT доставлен, ответ:', response);
+        });
+        return;
+      }
+      if (outcome === 'stopped') {
+        outreachLog('Рассылка остановлена пользователем');
+        return;
+      }
+      console.warn('[VK Outreach] Отправка не подтверждена:', task.name || task.vkUrl, outcome);
+      await sendOutreachRuntimeMessage({ action: 'OUTREACH_PREPARE_FAILED', vkUrl: task.vkUrl, name: task.name || '', reason: outcome });
+    } catch (error) {
+      console.error('[VK Outreach] Ошибка обработки задания рассылки:', error);
+      await chrome.storage.local.remove(OUTREACH_TASK_KEY).catch(() => null);
+    } finally {
+      outreachTaskInProgress = false;
+    }
+  }
+
   function sendCloseRequest() {
     chrome.runtime.sendMessage({ action: 'CLOSE_VK_CHECKER_TAB' }, () => {
       void chrome.runtime.lastError;
@@ -1023,6 +1514,18 @@
     chrome.runtime.sendMessage({ action: 'VK_CHECKER_ACTIVE', url: window.location.href }, () => {
       void chrome.runtime.lastError;
     });
+  }
+
+  // Удаляет компанию из базы (например, если в группе меньше 200 подписчиков).
+  // Актуальный массив leads перечитывается прямо перед удалением, чтобы не затереть соседние карточки.
+  async function removeSmallCommunityLead(lead) {
+    if (!lead || !lead.vkUrl) return;
+    const state = await chrome.storage.local.get({ leads: [] });
+    const leads = Array.isArray(state.leads) ? state.leads : [];
+    const matchIndex = leads.findIndex((item) => item.vkUrl === lead.vkUrl);
+    if (matchIndex < 0) return;
+    leads.splice(matchIndex, 1);
+    await chrome.storage.local.set({ leads });
   }
 
   async function completeQueueStep(lead, result) {
@@ -1117,6 +1620,16 @@
       // Метрики сообщества берём за один заход: правая панель, шапка и окно «Подробная информация».
       const metricsRoots = getMetricsRoots();
       const membersCount = extractMembersCount(infoRoots);
+
+      // Группы, где число подписчиков достоверно меньше 200, не подходят:
+      // сразу удаляем компанию из базы и переходим к следующей группе в очереди.
+      // При membersCount === null счётчик скрыт в настройках группы — компанию оставляем.
+      if (membersCount !== null && membersCount < 200) {
+        console.log('[VK Checker] Пропущена группа (< 200 подписчиков):', vkName || lead.name || lead.vkUrl, membersCount);
+        await removeSmallCommunityLead(lead);
+        return;
+      }
+
       const ratingInfo = extractRatingAndReviews();
       const activityMetrics = extractActivityMetrics(membersCount);
       const hasProductsBlock = detectProductsBlock(metricsRoots);
@@ -1197,13 +1710,49 @@
   }
 
   async function onPageReady() {
-    processPendingAutofill().catch((error) => {
-      console.error('[VK Checker] Ошибка автозаполнения сообщения:', error);
-    });
-    processQueue().catch((error) => {
-      console.error('[VK Checker] Ошибка проверки сообщества:', error);
+    const isTopFrame = isOutreachTopFrame();
+    // Автозаполнение одиночного сообщения и очередь проверки ВК работают только в основном фрейме,
+    // чтобы не запускаться внутри iframe (мини-чат ВК).
+    if (isTopFrame) {
+      processPendingAutofill().catch((error) => {
+        console.error('[VK Checker] Ошибка автозаполнения сообщения:', error);
+      });
+      processQueue().catch((error) => {
+        console.error('[VK Checker] Ошибка проверки сообщества:', error);
+      });
+    }
+    outreachLog('onPageReady:', isTopFrame ? 'top frame' : 'iframe', window.location.href);
+    processOutreachTask().catch((error) => {
+      console.error('[VK Outreach] Ошибка рассылки «Написать 20-ти»:', error);
     });
   }
+
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message && message.action === 'OUTREACH_RUN') {
+      outreachLog('Получено сообщение OUTREACH_RUN:', isOutreachTopFrame() ? 'top frame' : 'iframe');
+      processOutreachTask().catch((error) => {
+        console.error('[VK Outreach] Ошибка рассылки «Написать 20-ти»:', error);
+      });
+      sendResponse({ ok: true });
+      return false;
+    }
+    return false;
+  });
+
+  // Пробуждение обработки рассылки во всех фреймах при изменении outreachTask
+  // (например, когда диалог/мини-чат открывается внутри iframe).
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== 'local') return;
+    if (changes[OUTREACH_TASK_KEY]) {
+      const nextTask = changes[OUTREACH_TASK_KEY].newValue;
+      if (nextTask && nextTask.vkUrl) {
+        outreachLog('outreachTask изменился в storage, запускаю обработку:', nextTask.name || nextTask.vkUrl, '| stage:', nextTask.stage || 'start');
+        processOutreachTask().catch((error) => {
+          console.error('[VK Outreach] Ошибка обработки задания после изменения storage:', error);
+        });
+      }
+    }
+  });
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', onPageReady, { once: true });

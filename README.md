@@ -4,22 +4,22 @@
 
 ## Скачать расширение
 
-[Скачать ZIP-архив с расширением](https://github.com/maksvchanel1-tech/yandex-vk-parser/archive/refs/heads/main.zip)
+[Скачать ZIP-архив с расширением (рабочая версия)](https://github.com/maksvchanel1-tech/yandex-vk-parser/archive/7424980ea803ee1e446e1a4ab5c5cd893859ca6c.zip)
 
 ## Установка в Google Chrome
 
-1. Скачайте [ZIP-архив](https://github.com/maksvchanel1-tech/yandex-vk-parser/archive/refs/heads/main.zip) и распакуйте его в любую папку. Откройте вложенную папку `yandex-vk-parser-main`: внутри неё должен находиться файл `manifest.json`.
+1. Скачайте [ZIP-архив](https://github.com/maksvchanel1-tech/yandex-vk-parser/archive/7424980ea803ee1e446e1a4ab5c5cd893859ca6c.zip) и распакуйте его в любую папку. Откройте вложенную папку с расширением (её имя содержит хеш версии, внутри должен находиться файл `manifest.json`).
 2. Откройте страницу расширений Chrome: [chrome://extensions/](chrome://extensions/).
 3. Включите **«Режим разработчика»** в правом верхнем углу.
-4. Нажмите **«Загрузить распакованное расширение»** и выберите папку `yandex-vk-parser-main`, в которой лежит `manifest.json`.
+4. Нажмите **«Загрузить распакованное расширение»** и выберите распакованную папку, в которой лежит `manifest.json`.
 5. Закрепите иконку расширения на верхней панели браузера через меню расширений.
 
 ## Установка в Яндекс Браузер
 
-1. Скачайте [ZIP-архив](https://github.com/maksvchanel1-tech/yandex-vk-parser/archive/refs/heads/main.zip) и распакуйте его в любую папку. Откройте вложенную папку `yandex-vk-parser-main`: внутри неё должен находиться файл `manifest.json`.
+1. Скачайте [ZIP-архив](https://github.com/maksvchanel1-tech/yandex-vk-parser/archive/7424980ea803ee1e446e1a4ab5c5cd893859ca6c.zip) и распакуйте его в любую папку. Откройте вложенную папку с расширением (её имя содержит хеш версии, внутри должен находиться файл `manifest.json`).
 2. Откройте страницу расширений Яндекс Браузера: [browser://extensions/](browser://extensions/).
 3. Включите **«Режим разработчика»** в правом верхнем углу.
-4. Нажмите **«Загрузить распакованное расширение»** и выберите папку `yandex-vk-parser-main`, в которой лежит `manifest.json`.
+4. Нажмите **«Загрузить распакованное расширение»** и выберите распакованную папку, в которой лежит `manifest.json`.
 5. Закрепите иконку расширения на верхней панели браузера через меню расширений.
 
 ## Использование

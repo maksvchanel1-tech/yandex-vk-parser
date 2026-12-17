@@ -760,6 +760,8 @@
     'input[aria-label*="Поиск" i]'
   ];
   const STAGE2_CLIENT_TIMEOUT_MS = 60000;
+  // Кнопка «Архивировать» в штатном меню действий диалога ВКонтакте.
+  const ARCHIVE_MENU_ITEM_SELECTOR = 'button[data-testid="vkme_convo_action_archive"]';
 
   // Элемент списка диалогов по peerId (разметка VK Messenger: .ConvoListItem[data-peer-id]).
   function findDialogListItem(peerId) {
@@ -1837,6 +1839,9 @@
             folderMoveReason: ''
           });
         }
+        // Перенос подтверждён — нажимаем «Архивировать» для этого же диалога.
+        // Ошибка архивирования только логируется и не влияет на перенос и остальных клиентов.
+        await archiveCurrentDialogAfterMove(targetPeerId, client.name || targetPeerId);
       } else {
         failed += 1;
         failedClients.push(client);
@@ -2016,6 +2021,104 @@
       reason: addedToRejected && removedFromSource ? '' : 'checkbox-not-applied'
     };
   }
+  // ===== 3.1. Одно действие после успешного переноса: нажать «Архивировать» =====
+
+  // Видимая и доступная кнопка «Архивировать» в открытом меню действий диалога.
+  function findVisibleArchiveButton() {
+    return Array.from(document.querySelectorAll(ARCHIVE_MENU_ITEM_SELECTOR))
+      .find((element) => Boolean(element) && element.isConnected && isVisible(element)
+        && element.disabled !== true
+        && element.getAttribute('aria-disabled') !== 'true') || null;
+  }
+
+  // Короткое ожидание кнопки «Архивировать» в уже открытом меню.
+  async function waitForArchiveButton(timeoutMs) {
+    const deadline = Date.now() + (Number(timeoutMs) || 2500);
+    do {
+      const button = findVisibleArchiveButton();
+      if (button) return button;
+      await pause(200);
+    } while (Date.now() < deadline);
+    return findVisibleArchiveButton();
+  }
+
+  // Нажимает «Архивировать» для только что перенесённого диалога (одно действие).
+  // Если меню ещё открыто — использует его; если закрыто — открывает меню этого же диалога.
+  // Ошибки только логируются: результат переноса и обработка остальных клиентов не затрагиваются.
+  async function archiveCurrentDialogAfterMove(peerId, name) {
+    try {
+      const id = String(peerId || '').trim();
+      if (!id) return false;
+      const urlPeerId = getCurrentDialogPeerIdFromUrl();
+      if (urlPeerId && urlPeerId !== id) {
+        console.warn('[CRM Messenger] Архивирование пропущено — открыт другой диалог:', name || id);
+        return false;
+      }
+
+      // Если меню действий ещё открыто — не открываем его повторно.
+      let archiveButton = findVisibleArchiveButton();
+      if (!archiveButton) {
+        const listItem = findExactPeerDialogElement(id) || findDialogListItem(id);
+        if (!listItem || !listItem.isConnected) {
+          console.warn('[CRM Messenger] Кнопка «Архивировать» не найдена — диалог отсутствует в списке:', name || id);
+          return false;
+        }
+        try {
+          listItem.scrollIntoView({ block: 'center' });
+        } catch (error) {
+          // пропускаем
+        }
+        await pause(150);
+        await openMenuForListItem(findExactPeerDialogElement(id) || listItem);
+        archiveButton = await waitForArchiveButton(2500);
+      }
+
+      if (!archiveButton) {
+        closeContextMenu();
+        console.warn('[CRM Messenger] Кнопка «Архивировать» не появилась в меню диалога:', name || id);
+        return false;
+      }
+      // Защита от нажатия в чужом меню: кнопка не должна принадлежать другому элементу списка.
+      const owner = archiveButton.closest('[data-peer-id]');
+      if (owner) {
+        const ownerPeerId = String(owner.getAttribute('data-peer-id') || '').trim();
+        if (ownerPeerId && ownerPeerId !== id) {
+          closeContextMenu();
+          console.warn('[CRM Messenger] Меню «Архивировать» относится к другому диалогу:', name || id, ownerPeerId);
+          return false;
+        }
+      }
+
+      try {
+        simulateRealClick(archiveButton);
+      } catch (error) {
+        closeContextMenu();
+        console.warn('[CRM Messenger] Не удалось нажать «Архивировать»:', name || id, error);
+        return false;
+      }
+
+      // Признак завершения архивирования — меню закрылось (кнопка исчезла из DOM).
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        if (!findVisibleArchiveButton()) {
+          console.log('[CRM Messenger] Диалог архивирован после переноса:', name || id);
+          return true;
+        }
+        await pause(200);
+      }
+      closeContextMenu();
+      console.warn('[CRM Messenger] После нажатия «Архивировать» меню не закрылось:', name || id);
+      return false;
+    } catch (error) {
+      console.warn('[CRM Messenger] Ошибка архивирования диалога:', name || peerId, error);
+      try {
+        closeContextMenu();
+      } catch (innerError) {
+        // пропускаем
+      }
+      return false;
+    }
+  }
+
   // ===== 4. Анализ переписки и обход диалогов папки =====
 
   function buildFallbackAnalysis() {
@@ -2513,6 +2616,8 @@
         folderMovedAt: Date.now(),
         folderMoveReason: ''
       });
+      // Перенос подтверждён — нажимаем «Архивировать» для этого же диалога.
+      await archiveCurrentDialogAfterMove(peerId, item.name || peerId);
     }
     return result;
   }
